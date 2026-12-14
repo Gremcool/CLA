@@ -11,7 +11,7 @@ Two programs run together, started by one command:
 - **core.py** holds the database setup and text paging that both programs share.
 
 ## Pages
-- `/?view=submit` (or `/share`)  phones: Share a testimony + Cheer. The QR code opens this. Light, no Streamlit session per phone.
+- `/?view=submit` (or `/share`)  phones: Share a testimony, with a big Cheer button fixed at the bottom for reactions. The QR code opens this. Light, no Streamlit session per phone.
 - `/?view=screen`    the projected screen (press F11).
 - `/?view=operator`  the admin console (Queue, Screen, Categories, Data).
 - `/?view=classic`   the old Streamlit phone page, kept as a fallback.

@@ -403,7 +403,7 @@ PHONE_HTML = r'''<!doctype html>
 :root[data-theme="dark"]{--bg:#181A2B;--card:#262A45;--ink:#FFFDF8;--muted:#B7B3C9;--line:rgba(255,253,248,.4);--soft2:rgba(255,253,248,.18);--field:#1D2038;color-scheme:dark}
 *{box-sizing:border-box}
 html,body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--body);-webkit-font-smoothing:antialiased}
-body{padding:max(14px,env(safe-area-inset-top)) 16px max(28px,env(safe-area-inset-bottom))}
+body{padding:max(14px,env(safe-area-inset-top)) 16px calc(120px + env(safe-area-inset-bottom))}
 button,input,textarea{font:inherit;color:inherit}
 :focus-visible{outline:3px solid var(--yellow);outline-offset:2px}
 .appsw{position:fixed;top:max(10px,env(safe-area-inset-top));right:12px;z-index:20;display:flex;gap:2px;padding:2px;border-radius:99px;background:var(--card);border:2px solid var(--line)}
@@ -430,18 +430,32 @@ textarea{min-height:200px;resize:vertical;line-height:1.45}
 .hp{position:absolute;left:-9999px;width:1px;height:1px;opacity:0}
 .send{width:100%;margin-top:14px;border:2px solid #181A2B;border-radius:16px;background:var(--yellow);color:#181A2B;font-family:var(--head);font-weight:600;font-size:20px;padding:14px;cursor:pointer}
 .send:disabled{opacity:.45;cursor:not-allowed}
+.send{scroll-margin-bottom:130px}
+textarea,input[type=text]{scroll-margin-bottom:130px}
 .msg{min-height:22px;margin-top:10px;font-weight:700;font-size:15px;color:#d6334d}
 .done{text-align:center;padding:26px 8px}
 .done h1{font-size:36px}
 .pos{display:inline-block;background:var(--card);border:2px solid var(--line);border-radius:20px;padding:12px 26px;margin:6px 0 18px;font-weight:700}
 .pos b{display:block;font-family:var(--head);font-weight:600;font-size:44px;color:var(--orange);line-height:1}
 .ghost{border:2px solid var(--line);background:var(--card);border-radius:14px;padding:12px 20px;font-weight:800;font-size:16px;cursor:pointer}
-.rx{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:6px}
-.rxb{border:2px solid var(--line);background:var(--card);border-radius:20px;padding:14px 4px 10px;cursor:pointer;display:grid;gap:4px;justify-items:center;touch-action:manipulation;user-select:none;-webkit-user-select:none}
-.rxb span{font-size:42px;line-height:1.1;transition:transform .12s}
-.rxb small{font-weight:800;font-size:13px;color:var(--muted)}
-.rxb:active span,.rxb.pop span{transform:scale(1.35)}
-.rxb:disabled{opacity:.45}
+.rx{display:grid;grid-template-columns:repeat(2,1fr);gap:12px;margin-top:6px}
+.rxb{position:relative;min-height:116px;border:2px solid var(--line);background:var(--card);border-radius:22px;cursor:pointer;display:grid;gap:2px;place-items:center;align-content:center;touch-action:manipulation;user-select:none;-webkit-user-select:none}
+.rxb:nth-child(5){grid-column:1/3;min-height:100px}
+.rxb span{font-size:52px;line-height:1.05;transition:transform .12s}
+.rxb small{font-weight:800;font-size:15px;color:var(--muted)}
+.rxb:active span,.rxb.pop span{transform:scale(1.3)}
+.rxb .n{position:absolute;top:8px;right:12px;font-family:var(--head);font-weight:600;font-size:16px;color:var(--orange);opacity:0;font-style:normal}
+.rxb.has .n{opacity:1}
+.fl{position:fixed;bottom:110px;font-size:38px;line-height:1;pointer-events:none;z-index:30;animation:up 1.8s ease-out forwards}
+@keyframes up{0%{transform:translateY(0) scale(.7);opacity:0}12%{opacity:1}100%{transform:translateY(-320px) scale(1.3);opacity:0}}
+.cheerbar{position:fixed;left:max(12px,env(safe-area-inset-left));right:max(12px,env(safe-area-inset-right));bottom:max(12px,env(safe-area-inset-bottom));max-width:536px;margin:0 auto;z-index:25;min-height:66px;border:2px solid #181A2B;border-radius:22px;background:var(--orange);color:#181A2B;font-family:var(--head);font-weight:600;font-size:22px;display:flex;align-items:center;justify-content:center;gap:10px;cursor:pointer;box-shadow:0 6px 0 rgba(24,26,43,.28);touch-action:manipulation}
+.cheerbar .em{font-size:30px;line-height:1}
+.cheerbar.back{background:var(--yellow)}
+.cheerbar:active{transform:translateY(3px);box-shadow:0 3px 0 rgba(24,26,43,.28)}
+.cheerbar.pulse{animation:pulse 2.8s ease-in-out infinite}
+.cheerbar.away{transform:translateY(160%);transition:transform .2s}
+@keyframes pulse{0%,70%,100%{transform:none}80%{transform:scale(1.035)}90%{transform:none}}
+.rxb:disabled{opacity:.45}.rxb:disabled{opacity:.45}
 [hidden]{display:none!important}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
@@ -452,11 +466,6 @@ textarea{min-height:200px;resize:vertical;line-height:1.45}
 </div>
 <main class="wrap">
   <div class="eyebrow" id="eyebrow">Testimony</div>
-  <nav class="tabs" role="tablist">
-    <button role="tab" id="tShare" aria-selected="true">Share a testimony</button>
-    <button role="tab" id="tCheer" aria-selected="false">Cheer 🙌</button>
-  </nav>
-
   <section id="share">
     <h1>What has God done for you?</h1>
     <p class="sub" id="sub">Share it in your own words. Long stories are shown in parts.</p>
@@ -489,6 +498,7 @@ textarea{min-height:200px;resize:vertical;line-height:1.45}
     <div class="rx" id="rx"></div>
   </section>
 </main>
+<button class="cheerbar pulse" id="bar" type="button"><span class="em">🙌</span><span class="t">Cheer on the testimonies</span></button>
 <noscript><p style="text-align:center">Please turn on JavaScript to share a testimony.</p></noscript>
 <script>
 (function(){
@@ -536,7 +546,7 @@ function applyCfg(){
   $("eyebrow").textContent=cfg.header;$("lim").textContent="up to "+cfg.maxWords+" words";renderCats();
   $("sub").textContent="Share it in your own words, up to "+cfg.maxWords+" words. Long stories are shown in parts.";
   [].forEach.call(document.querySelectorAll(".rxb"),function(b){b.disabled=!cfg.reactions});
-  $("cheerSub").textContent=cfg.reactions?"Tap to cheer. Your reaction floats up on the big screen.":"Reactions are paused for now. Please check back in a moment.";
+  renderBar();$("cheerSub").textContent=cfg.reactions?"Tap to cheer. Your reaction floats up on the big screen.":"Reactions are paused for now. Please check back in a moment.";
   check();
 }
 function loadConfig(){
@@ -544,19 +554,29 @@ function loadConfig(){
 }
 loadConfig();setInterval(loadConfig,20000+Math.random()*10000);
 
-/* ---- tabs ---- */
-function tab(which){
-  var share=which==="share";
-  $("tShare").setAttribute("aria-selected",String(share));$("tCheer").setAttribute("aria-selected",String(!share));
-  $("cheer").hidden=share;
-  $("share").hidden=!share||!!$("share").dataset.sent;$("thanks").hidden=!share||!$("share").dataset.sent;
+/* ---- the big button switches between the form and the cheer screen ---- */
+var view="share";
+function renderBar(){
+  var bar=$("bar"),cheer=view==="cheer";
+  bar.hidden=!cheer&&!cfg.reactions;                       // reactions switched off: no Cheer button
+  bar.classList.toggle("back",cheer);bar.classList.toggle("pulse",!cheer);
+  bar.querySelector(".em").textContent=cheer?"✍️":"🙌";
+  bar.querySelector(".t").textContent=cheer?"Back to my testimony":"Cheer on the testimonies";
 }
-$("tShare").onclick=function(){tab("share")};$("tCheer").onclick=function(){tab("cheer")};
+function tab(which){
+  view=which;var share=which==="share",sent=!!$("share").dataset.sent;
+  $("cheer").hidden=share;$("share").hidden=!share||sent;$("thanks").hidden=!share||!sent;
+  renderBar();window.scrollTo(0,0);
+}
+$("bar").onclick=function(){tab(view==="cheer"?"share":"cheer")};
+/* the button steps out of the way while someone is typing, so it never covers the box or the keyboard */
+document.addEventListener("focusin",function(e){if(e.target.matches&&e.target.matches("input,textarea"))$("bar").classList.add("away")});
+document.addEventListener("focusout",function(){setTimeout(function(){var a=document.activeElement;if(!(a&&a.matches&&a.matches("input,textarea")))$("bar").classList.remove("away")},120)});
 
 /* ---- the form ---- */
 function check(){
   var n=words($("text").value),over=n>cfg.maxWords;
-  $("wc").textContent=n+" word"+(n===1?"":"s");$("wc").className=over?"bad":"";
+  $("wc").textContent=n+" word"+(n===1?"":"s")+(n>0&&n<5?" · write at least 5 words":"");$("wc").className=over?"bad":"";
   $("lim").className=over?"bad":"";
   $("send").disabled=sending||n<5||over||!cat;
 }
@@ -587,14 +607,21 @@ $("again").onclick=function(){delete $("share").dataset.sent;$("text").value="";
 
 /* ---- reactions: taps are counted here and sent about once a second ---- */
 var pending={},times=[];
+function floatUp(emoji){
+  if(document.querySelectorAll(".fl").length>12)return;
+  var f=document.createElement("span");f.className="fl";f.textContent=emoji;
+  f.style.right=(16+Math.random()*90)+"px";document.body.appendChild(f);setTimeout(function(){f.remove()},1900);
+}
 RX.forEach(function(r){
   var b=document.createElement("button");b.type="button";b.className="rxb";b.setAttribute("aria-label",r[2]);
-  b.innerHTML="<span>"+r[1]+"</span><small>"+r[2]+"</small>";
+  b.innerHTML='<span>'+r[1]+'</span><small>'+r[2]+'</small><i class="n"></i>';
+  var total=0;
   b.onclick=function(){
     var now=Date.now();times=times.filter(function(t){return now-t<1000});
     if(times.length>=6||!cfg.reactions)return;                       // at most 6 taps a second per phone
     times.push(now);pending[r[0]]=(pending[r[0]]||0)+1;
-    b.classList.add("pop");setTimeout(function(){b.classList.remove("pop")},140);
+    total++;b.querySelector(".n").textContent="×"+total;b.classList.add("has","pop");setTimeout(function(){b.classList.remove("pop")},140);
+    floatUp(r[1]);
   };
   $("rx").appendChild(b);
 });
@@ -604,6 +631,7 @@ setInterval(function(){
   fetch("/api/react",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({did:did,counts:counts})})
     .then(function(r){return r.json()}).then(function(j){if(j&&j.on===false){cfg.reactions=false;applyCfg()}}).catch(function(){});
 },1000+Math.random()*400);
+renderBar();
 check();
 })();
 </script>
