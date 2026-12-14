@@ -1234,6 +1234,14 @@ label:has(input[role="switch"]:not(:checked)) > div:nth-of-type(1){background:va
 [class*="st-key-rx_"] button p{font-size:2rem!important;line-height:1.2}
 [class*="st-key-qf_"] button,[class*="st-key-qr_"] button,[class*="st-key-qa_"] button,[class*="st-key-qx_"] button{min-height:3.1rem;font-size:1.4rem!important}
 [class*="st-key-qf_"] button p,[class*="st-key-qr_"] button p,[class*="st-key-qa_"] button p,[class*="st-key-qx_"] button p{font-size:1.7rem!important;font-weight:800!important;line-height:1}
+.lks{display:grid;gap:12px;margin-top:.4rem}
+.lk{display:flex;align-items:center;gap:14px;background:var(--card);border:2px solid var(--line);border-radius:18px;padding:14px 16px;text-decoration:none!important;color:var(--ink)}
+.lk:hover{background:var(--soft2)}
+.lkn{display:grid;place-items:center;flex:none;width:48px;height:48px;border-radius:50%;border:2px solid #181A2B;font-family:var(--head);font-weight:700;font-size:1.3rem;color:#181A2B}
+.lkt{display:grid;gap:1px;min-width:0}
+.lkt b{font-family:var(--head);font-weight:600;font-size:1.3rem;color:var(--ink)}
+.lkt small{font-weight:700;font-size:1rem;color:var(--muted)}
+.lkt em{font-style:normal;font-weight:700;font-size:.85rem;color:var(--muted);word-break:break-all;opacity:.85}
 .tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:.4rem 0 .8rem}
 @media (max-width:760px){.tiles{grid-template-columns:repeat(2,1fr)}}
 .tile{display:flex;align-items:center;gap:12px;background:var(--card);border:2px solid var(--line);border-radius:18px;padding:12px 14px}
@@ -1603,12 +1611,18 @@ def rows(items, kind):
 
 
 def landing():
-    inject(CSS_CHROME, theme_css(appearance()), CSS_PAGES, ".block-container{max-width:520px;padding-top:4.2rem}")
+    inject(CSS_CHROME, theme_css(appearance()), CSS_PAGES, ".block-container{max-width:560px;padding-top:4.2rem}")
     appearance_control()
-    page_head("Testimony Wall", "Choose a page")
-    for label, view in [("Send a testimony (phones)", "submit"), ("Full-screen display (projector)", "screen"),
-                        ("Operator console (media desk)", "operator")]:
-        st.html(f'<p><a href="?view={view}" target="_self" style="color:#f2b84b;font-weight:700">{label}</a></p>')
+    page_head(site_header(), "Choose a page", "Bookmark the ones you need. Phones use the first one; the QR code opens it.")
+    base = PUBLIC_URL
+    items = [("1", "#FFC93C", "Phones", "Send a testimony and cheer", "/share"),
+             ("2", "#FF7A1A", "Projector", "The full-screen display", "/?view=screen"),
+             ("3", "#7ADFB0", "Media desk", "The operator console", "/?view=operator")]
+    cards = "".join(
+        f'<a class="lk" href="{href}" target="_self"><span class="lkn" style="background:{col}">{n}</span>'
+        f'<span class="lkt"><b>{title}</b><small>{_html.escape(sub)}</small><em>{_html.escape(base + href)}</em></span></a>'
+        for n, col, title, sub, href in items)
+    st.html(f'<div class="lks">{cards}</div>')
 
 
 def main():
