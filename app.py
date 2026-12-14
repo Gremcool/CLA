@@ -1,0 +1,1544 @@
+"""
+Testimony Wall for Streamlit
+============================
+One app, three pages, chosen with the ?view= part of the address:
+
+  /?view=submit    phones (this is what the QR code opens)
+  /?view=screen    the full-screen display for the projector / ProPresenter
+  /?view=operator  the media-desk console (queue, pause, skip, review)
+
+All testimonies live in one SQLite file, so 100 people can send at once and the
+screen still shows them one at a time, in the order they arrived.
+
+Run it:      streamlit run app.py
+Settings:    PUBLIC_URL     address people reach the app on (used for the QR code)
+             OPERATOR_PIN   optional PIN for the operator page
+             TESTIMONY_DB   path of the database file (default: testimonies.db)
+"""
+import base64
+import csv
+import hashlib
+import html as _html
+import hmac
+import io
+import json
+import math
+import os
+import random
+import re
+import secrets
+import sqlite3
+import time
+from contextlib import contextmanager
+from functools import lru_cache
+
+import streamlit as st
+
+st.set_page_config(
+    page_title="Testimony Wall",
+    page_icon="🕊️",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
+
+# --------------------------------------------------------------------------- #
+# Settings
+# --------------------------------------------------------------------------- #
+def _secret(name, default=""):
+    try:
+        return str(st.secrets[name])
+    except Exception:
+        return os.environ.get(name, default)
+
+
+DB_PATH = _secret("TESTIMONY_DB", "testimonies.db")
+PUBLIC_URL = _secret("PUBLIC_URL", "http://localhost:8501").rstrip("/")
+OPERATOR_PIN = _secret("OPERATOR_PIN", "")
+
+MAX_WORDS = 600          # longest testimony people may send
+PAGE_WORDS = 36          # a long testimony is shown in parts of about this size
+MAX_LOGO = 600 * 1024    # largest logo file the admin can upload
+BACKUP_DIR = _secret("BACKUP_DIR", "backups")
+SEND_COOLDOWN = 20       # seconds a phone must wait before sending another
+BLOCKED = {"fuck", "shit", "bitch", "damn"}   # anything with these waits for review; edit freely
+
+# The starting categories. The admin can rename, recolour, hide, reorder, add and delete them
+# in the Categories tab; after the first start they live in the database, not here.
+DEFAULT_CATS = [
+    ("healing", "Healing", "#34d399"),
+    ("provision", "Provision", "#fbbf24"),
+    ("salvation", "Salvation", "#fb7185"),
+    ("breakthrough", "Breakthrough", "#a78bfa"),
+    ("thanks", "Thanksgiving", "#38bdf8"),
+    ("protection", "Protection", "#60a5fa"),
+    ("promotion", "Promotion", "#f472b6"),
+]
+MAX_CATS = 12
+POOLS = {
+    "healing": ["sunrise", "meadow", "mist", "forest", "clouds"],
+    "provision": ["savanna", "meadow", "sunrise", "ocean"],
+    "salvation": ["beams", "stained", "clouds", "sunrise"],
+    "breakthrough": ["mist", "aurora", "ocean", "sunrise", "clouds"],
+    "thanks": ["clouds", "savanna", "night", "forest", "ocean"],
+    "protection": ["mist", "forest", "stained", "beams", "night"],
+    "promotion": ["sunrise", "clouds", "meadow", "savanna", "aurora"],
+}   # categories the admin adds themselves use any backdrop
+REACTIONS = {"smile": "😊", "clap": "👏", "love": "❤️", "hallelujah": "🙌", "wow": "😮"}
+REACTION_LABELS = {"smile": "Smile", "clap": "Clap", "love": "Love it", "hallelujah": "Hallelujah", "wow": "Wow"}
+DEFAULTS = {"gap": "2", "pace": "2.8", "auto": "1", "running": "1",
+            "header": "Testimony", "show_qr": "1", "show_thanks": "1", "logo_v": "0",
+            "show_meter": "1", "reactions": "1", "screen_theme": "dark",
+            "guide_until": "0", "guide_idle": "0", "guide_url": ""}
+
+# --------------------------------------------------------------------------- #
+# Database
+# --------------------------------------------------------------------------- #
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS t(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, text TEXT, cat TEXT, status TEXT,
+  sort_key REAL, words INTEGER, pages TEXT, scene TEXT, created REAL);
+CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS assets(k TEXT PRIMARY KEY, mime TEXT, data BLOB);
+CREATE TABLE IF NOT EXISTS reactions(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, ts REAL);
+CREATE TABLE IF NOT EXISTS categories(key TEXT PRIMARY KEY, label TEXT, color TEXT, sort INTEGER, active INTEGER);
+CREATE TABLE IF NOT EXISTS engine(
+  id INTEGER PRIMARY KEY CHECK(id=1), phase TEXT, live_id INTEGER, page_idx INTEGER,
+  t0 REAL, dur REAL, gap_dur REAL, last_name TEXT, scene TEXT, prev_scene TEXT,
+  paused_at REAL, last_seen REAL);
+CREATE INDEX IF NOT EXISTS t_status ON t(status, sort_key);
+INSERT OR IGNORE INTO engine VALUES(1,'idle',NULL,0,0,0,2,'','night','',0,0);
+"""
+ENGINE_COLS = ["phase", "live_id", "page_idx", "t0", "dur", "gap_dur",
+               "last_name", "scene", "prev_scene", "paused_at", "last_seen"]
+
+
+@st.cache_resource
+def init_db():
+    c = sqlite3.connect(DB_PATH, timeout=15)
+    c.execute("PRAGMA journal_mode=WAL")
+    c.executescript(SCHEMA)
+    if not c.execute("SELECT 1 FROM settings WHERE k='cats_seeded'").fetchone():   # first start (or first start after this update)
+        for i, (k, label, color) in enumerate(DEFAULT_CATS):
+            c.execute("INSERT OR IGNORE INTO categories VALUES(?,?,?,?,1)", (k, label, color, i))
+        c.execute("INSERT INTO settings(k,v) VALUES('cats_seeded','1')")
+    c.commit()
+    c.close()
+    return True
+
+
+@contextmanager
+def conn(write=False):
+    init_db()
+    c = sqlite3.connect(DB_PATH, timeout=15, isolation_level=None)
+    c.row_factory = sqlite3.Row
+    try:
+        if write:
+            c.execute("BEGIN IMMEDIATE")
+        yield c
+        if write:
+            c.execute("COMMIT")
+    except Exception:
+        if c.in_transaction:
+            c.execute("ROLLBACK")
+        raise
+    finally:
+        c.close()
+
+
+def get_settings(c):
+    d = {**DEFAULTS, **{r["k"]: r["v"] for r in c.execute("SELECT k,v FROM settings")}}
+    return {"gap": float(d["gap"]), "pace": float(d["pace"]),
+            "auto": d["auto"] == "1", "running": d["running"] == "1",
+            "header": d["header"], "show_qr": d["show_qr"] == "1",
+            "show_thanks": d["show_thanks"] == "1", "logo_v": d["logo_v"],
+            "show_meter": d["show_meter"] == "1", "reactions": d["reactions"] == "1",
+            "screen_theme": d["screen_theme"] if d["screen_theme"] in ("dark", "light") else "dark",
+            "guide_until": float(d["guide_until"] or 0), "guide_idle": d["guide_idle"] == "1",
+            "guide_url": d["guide_url"]}
+
+
+def put_setting(c, k, v):
+    c.execute("INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, str(v)))
+
+
+def load_engine(c):
+    return dict(c.execute("SELECT * FROM engine WHERE id=1").fetchone())
+
+
+def save_engine(c, e):
+    c.execute("UPDATE engine SET " + ",".join(f"{k}=?" for k in ENGINE_COLS) + " WHERE id=1",
+              [e[k] for k in ENGINE_COLS])
+
+
+def get_t(c, tid):
+    r = c.execute("SELECT * FROM t WHERE id=?", (tid,)).fetchone()
+    return dict(r) if r else None
+
+
+def first_queued(c):
+    r = c.execute("SELECT * FROM t WHERE status='queued' ORDER BY sort_key, id LIMIT 1").fetchone()
+    return dict(r) if r else None
+
+
+def get_cats(active_only=True):
+    """Ordered {key: (label, colour)}."""
+    with conn() as c:
+        q = "SELECT * FROM categories " + ("WHERE active=1 " if active_only else "") + "ORDER BY sort, rowid"
+        return {r["key"]: (r["label"], r["color"]) for r in c.execute(q)}
+
+
+def cat_info(key, allc=None):
+    allc = allc if allc is not None else get_cats(False)
+    return allc.get(key, (key.replace("-", " ").title(), "#9ca3af"))
+
+
+def category_usage():
+    with conn() as c:
+        return {r["cat"]: r["n"] for r in c.execute("SELECT cat, COUNT(*) n FROM t GROUP BY cat")}
+
+
+def cmd_cat_edit(key):
+    ss = st.session_state
+    label = (ss.get(f"cl_{key}") or "").strip()[:24]
+    color = ss.get(f"cc_{key}") or ""
+    active = 1 if ss.get(f"ca_{key}", True) else 0
+    with conn(True) as c:
+        old = c.execute("SELECT * FROM categories WHERE key=?", (key,)).fetchone()
+        if not old:
+            return
+        if not label or not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+            ss[f"cl_{key}"] = old["label"]
+            return
+        if c.execute("SELECT 1 FROM categories WHERE lower(label)=lower(?) AND key!=?", (label, key)).fetchone():
+            ss["cat_msg"] = "Another category already uses that name."
+            ss[f"cl_{key}"] = old["label"]
+            return
+        if not active and c.execute("SELECT COUNT(*) FROM categories WHERE active=1 AND key!=?", (key,)).fetchone()[0] == 0:
+            ss["cat_msg"] = "Keep at least one category visible."
+            ss[f"ca_{key}"] = True
+            return
+        c.execute("UPDATE categories SET label=?, color=?, active=? WHERE key=?", (label, color, active, key))
+
+
+def cmd_cat_add():
+    ss = st.session_state
+    label = (ss.get("new_cat_name") or "").strip()[:24]
+    color = ss.get("new_cat_color") or "#f472b6"
+    if len(label) < 2:
+        ss["cat_msg"] = "Please type a name for the new category."
+        return
+    with conn(True) as c:
+        if c.execute("SELECT COUNT(*) FROM categories").fetchone()[0] >= MAX_CATS:
+            ss["cat_msg"] = f"You can have up to {MAX_CATS} categories. Hide or delete one first."
+            return
+        if c.execute("SELECT 1 FROM categories WHERE lower(label)=lower(?)", (label,)).fetchone():
+            ss["cat_msg"] = "That category already exists."
+            return
+        base = re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-") or "category"
+        key, n = base, 2
+        while c.execute("SELECT 1 FROM categories WHERE key=?", (key,)).fetchone():
+            key, n = f"{base}-{n}", n + 1
+        top = c.execute("SELECT COALESCE(MAX(sort),-1) FROM categories").fetchone()[0]
+        c.execute("INSERT INTO categories VALUES(?,?,?,?,1)", (key, label, color, top + 1))
+    ss["new_cat_name"] = ""
+    ss["cat_msg"] = f"Added \u201c{label}\u201d. It now appears on phones."
+
+
+def cmd_cat_move(key):
+    with conn(True) as c:
+        rows_ = c.execute("SELECT key FROM categories ORDER BY sort, rowid").fetchall()
+        keys = [r["key"] for r in rows_]
+        i = keys.index(key) if key in keys else 0
+        if i > 0:
+            keys[i - 1], keys[i] = keys[i], keys[i - 1]
+            for n, k in enumerate(keys):
+                c.execute("UPDATE categories SET sort=? WHERE key=?", (n, k))
+
+
+def cmd_cat_delete(key):
+    ss = st.session_state
+    with conn(True) as c:
+        if c.execute("SELECT COUNT(*) FROM t WHERE cat=?", (key,)).fetchone()[0]:
+            ss["cat_msg"] = "That category has testimonies. Hide it instead."
+            return
+        if c.execute("SELECT COUNT(*) FROM categories").fetchone()[0] <= 1:
+            ss["cat_msg"] = "Keep at least one category."
+            return
+        c.execute("DELETE FROM categories WHERE key=?", (key,))
+
+
+# --------------------------------------------------------------------------- #
+# Text helpers: counting words and splitting long testimonies into parts
+# --------------------------------------------------------------------------- #
+def words(text):
+    return len(text.split())
+
+
+def paginate(text):
+    paras = [p.strip() for p in re.split(r"\n+", text) if p.strip()]
+    sents = []
+    for p in paras:
+        for m in re.findall(r"[^.!?]+[.!?]+[\"”’']*\s*|[^.!?]+$", p) or [p]:
+            if m.strip():
+                sents.append(m.strip())
+    pieces = []
+    for s in sents:
+        w = s.split()
+        if len(w) <= 60:
+            pieces.append(s)
+        else:
+            pieces += [" ".join(w[i:i + 40]) for i in range(0, len(w), 40)]
+    total = sum(words(s) for s in pieces)
+    n = max(1, -(-total // PAGE_WORDS))
+    target = -(-total // n)
+    pages, cur, cw = [], [], 0
+    for s in pieces:
+        w = words(s)
+        if cur and cw + w > target * 1.15 and len(pages) < n - 1:
+            pages.append(" ".join(cur))
+            cur, cw = [], 0
+        cur.append(s)
+        cw += w
+    if cur:
+        pages.append(" ".join(cur))
+    if len(pages) > 1 and words(pages[-1]) < 15:      # avoid a tiny last part
+        pages[-2] += " " + pages.pop()
+    return pages or [text]
+
+
+def page_secs(page, pace):
+    return max(5.0, words(page) / pace + 2.2)
+
+
+def read_secs(pages, pace):
+    return sum(page_secs(p, pace) for p in pages)
+
+
+def fmt_secs(s):
+    s = int(round(s))
+    return f"{s}s" if s < 60 else f"{s // 60}m" + (f" {s % 60}s" if s % 60 else "")
+
+
+def font_k(w):
+    return 6.0 if w <= 12 else 5.0 if w <= 22 else 4.3 if w <= 30 else 3.8 if w <= 40 else 3.4
+
+
+# --------------------------------------------------------------------------- #
+# Queue commands (used by the phone page and the operator page)
+# --------------------------------------------------------------------------- #
+def add_testimony(name, text, cat):
+    text = text.strip()
+    name = (name or "").strip()[:30] or "Anonymous"
+    flagged = any(w in re.findall(r"[a-z']+", text.lower()) for w in BLOCKED)
+    valid = get_cats()
+    if cat not in valid:
+        cat = next(iter(valid), "healing")
+    with conn(True) as c:
+        s = get_settings(c)
+        status = "queued" if (s["auto"] and not flagged) else "pending"
+        cur = c.execute(
+            "INSERT INTO t(name,text,cat,status,sort_key,words,pages,created) VALUES(?,?,?,?,0,?,?,?)",
+            (name, text, cat, status, words(text), json.dumps(paginate(text)), time.time()))
+        tid = cur.lastrowid
+        c.execute("UPDATE t SET sort_key=id WHERE id=?", (tid,))
+        pos, eta = queue_position(c, tid, s)
+    return {"id": tid, "status": status, "pos": pos, "eta": eta}
+
+
+def queue_position(c, tid, s):
+    rows = c.execute("SELECT id,pages FROM t WHERE status='queued' ORDER BY sort_key,id").fetchall()
+    eta, pos = 0.0, 0
+    for i, r in enumerate(rows):
+        if r["id"] == tid:
+            pos = i + 1
+            break
+        eta += read_secs(json.loads(r["pages"]), s["pace"]) + s["gap"]
+    if not pos:
+        return 0, 0
+    e = load_engine(c)
+    if e["phase"] == "show" and e["live_id"]:
+        live = get_t(c, e["live_id"])
+        left = read_secs(json.loads(live["pages"]), s["pace"]) - elapsed_in(e, live, s, time.time())
+        eta += max(0, left) + s["gap"]
+    return pos, eta
+
+
+def elapsed_in(e, live, s, now):
+    pages = json.loads(live["pages"])
+    done = sum(page_secs(p, s["pace"]) for p in pages[: e["page_idx"]])
+    ref = now if s["running"] else e["paused_at"]
+    return done + max(0.0, min(e["dur"], ref - e["t0"]))
+
+
+def cmd_toggle_run():
+    now = time.time()
+    with conn(True) as c:
+        s, e = get_settings(c), load_engine(c)
+        if s["running"]:
+            e["paused_at"] = now
+            put_setting(c, "running", 0)
+        else:
+            e["t0"] += now - (e["paused_at"] or now)
+            e["last_seen"] = now
+            put_setting(c, "running", 1)
+        save_engine(c, e)
+
+
+def cmd_skip():
+    now = time.time()
+    with conn(True) as c:
+        s, e = get_settings(c), load_engine(c)
+        if not s["running"]:
+            e["last_seen"] = now
+            put_setting(c, "running", 1)
+        if e["phase"] == "show" and e["live_id"]:
+            finish_live(c, e, get_t(c, e["live_id"]), s, now)
+        elif e["phase"] == "gap":
+            e["phase"] = "idle"
+        save_engine(c, e)
+
+
+def cmd_front(tid):
+    with conn(True) as c:
+        m = c.execute("SELECT MIN(sort_key) FROM t WHERE status='queued'").fetchone()[0] or 0
+        c.execute("UPDATE t SET sort_key=? WHERE id=?", (m - 1, tid))
+
+
+def cmd_set_status(tid, status):
+    with conn(True) as c:
+        c.execute("UPDATE t SET status=? WHERE id=?", (status, tid))
+
+
+def cmd_approve_all():
+    with conn(True) as c:
+        c.execute("UPDATE t SET status='queued' WHERE status='pending'")
+
+
+def cmd_setting(key, state_key, cast=str):
+    with conn(True) as c:
+        put_setting(c, key, int(st.session_state[state_key]) if cast is bool else st.session_state[state_key])
+
+
+SAMPLES = [
+    ("healing", "Three months ago the doctors told us my mother might not walk again. This morning she walked down the aisle to her seat. God is faithful and we are still in awe."),
+    ("provision", "I lost my job in March and we were down to our last bag of maize flour. Last week a stranger from this church paid our rent and a new job came through on Monday. Thank you, Jesus."),
+    ("salvation", "I came to this church only to drop off my sister. I stayed for the service, and for the first time in twenty years I wept and gave my life to Christ."),
+    ("breakthrough", "After seven years of waiting, my wife and I welcomed our baby girl on Tuesday. Every prayer was heard."),
+    ("thanks", "Thank you, God, for bringing me safely through the accident. The car is gone but I walked out without a scratch."),
+    ("healing", "My daughter had fever for nine days and the hospital could not find the cause. We prayed all night, and by morning she was laughing and asking for breakfast."),
+    ("protection", "A truck lost control and crashed right where I had been standing a moment earlier. I walked away without a scratch. God covered me."),
+    ("promotion", "After six years in the same position I was promoted this month, with a team of my own. Thank you, Lord, for opening that door."),
+    ("breakthrough", "I passed my final exams after failing twice. I almost gave up, but this church kept telling me God was not finished."),
+    ("provision", "We planted in faith when the rains were late. The harvest this season was the best our family has ever had."),
+    ("breakthrough", "I forgave my brother this year after ten years of silence. Yesterday we shared a meal together for the first time. Forgiveness is a miracle too. "
+                     "For a long time I thought I was waiting for him to apologise. What I was really waiting for was permission to let go. "
+                     "One Sunday the pastor said that bitterness is a prison we build for someone else and then live in ourselves, and I wrote down those words on my bulletin. "
+                     "I called him that same week. We were both nervous. We talked about nothing for ten minutes and then he cried and so did I. "
+                     "Thank you, God, for giving me my brother back."),
+]
+NAMES = ["Grace W.", "Brian O.", "Mary A.", "Kevin M.", "Faith N.", "Joseph K.", "Esther A.", "Peter O.",
+         "Lydia N.", "Samuel T.", "Ruth A.", "David O.", "Naomi K.", "Anonymous", "Hannah W.", "Caleb O."]
+
+
+def cmd_load_test(n=100):
+    with conn(True) as c:
+        s = get_settings(c)
+        for _ in range(n):
+            cat, text = random.choice(SAMPLES)
+            cur = c.execute(
+                "INSERT INTO t(name,text,cat,status,sort_key,words,pages,created) VALUES(?,?,?,?,0,?,?,?)",
+                (random.choice(NAMES), text, cat, "queued" if s["auto"] else "pending",
+                 words(text), json.dumps(paginate(text)), time.time()))
+            c.execute("UPDATE t SET sort_key=id WHERE id=?", (cur.lastrowid,))
+
+
+# --------------------------------------------------------------------------- #
+# The engine: decides what is on screen. Only the screen page advances it.
+# --------------------------------------------------------------------------- #
+def assign_scene(c, e, t):
+    sc = t.get("scene")
+    if not sc:
+        base = POOLS.get(t["cat"]) or list(SCENES)
+        pool = [k for k in base if k != e["scene"]] or list(base)
+        sc = random.choice(pool)
+        c.execute("UPDATE t SET scene=? WHERE id=?", (sc, t["id"]))
+        t["scene"] = sc
+    if sc != e["scene"]:
+        e["prev_scene"], e["scene"] = e["scene"], sc
+
+
+def finish_live(c, e, live, s, at):
+    if live:
+        c.execute("UPDATE t SET status='done' WHERE id=?", (live["id"],))
+        e["last_name"] = live["name"]
+    e.update(phase="gap", live_id=None, t0=at, gap_dur=s["gap"], page_idx=0)
+    nxt = first_queued(c)
+    if nxt:                       # change the backdrop during the pause
+        assign_scene(c, e, nxt)
+
+
+def step(c, e, s, now):
+    """Advance the engine by one move. Returns True if something changed."""
+    if e["phase"] == "show":
+        live = get_t(c, e["live_id"]) if e["live_id"] else None
+        if not live:
+            e["phase"] = "idle"
+            return True
+        pages = json.loads(live["pages"])
+        if now - e["t0"] >= e["dur"]:
+            if e["page_idx"] < len(pages) - 1:
+                e["t0"] += e["dur"]
+                e["page_idx"] += 1
+                e["dur"] = page_secs(pages[e["page_idx"]], s["pace"])
+            else:
+                finish_live(c, e, live, s, e["t0"] + e["dur"])
+            return True
+    elif e["phase"] == "gap":
+        if now - e["t0"] >= e["gap_dur"]:
+            e["phase"] = "idle"
+            return True
+    if e["phase"] == "idle":
+        nxt = first_queued(c)
+        if nxt:
+            c.execute("UPDATE t SET status='live' WHERE id=?", (nxt["id"],))
+            assign_scene(c, e, nxt)
+            pages = json.loads(nxt["pages"])
+            e.update(phase="show", live_id=nxt["id"], page_idx=0, t0=now, dur=page_secs(pages[0], s["pace"]))
+            return True
+    return False
+
+
+def snapshot(c, e, s, now):
+    live, pages = None, []
+    if e["live_id"]:
+        live = get_t(c, e["live_id"])
+        if live:
+            pages = json.loads(live["pages"])
+    counts = {r["cat"]: r["n"] for r in c.execute(
+        "SELECT cat, COUNT(*) n FROM t WHERE status IN ('queued','live','done') GROUP BY cat")}
+    return {**e, "live": live, "pages": pages, "pace": s["pace"], "gap": s["gap"],
+            "running": s["running"], "auto": s["auto"], "now": now, "counts": counts,
+            "header": s["header"], "show_qr": s["show_qr"], "show_thanks": s["show_thanks"], "logo_v": s["logo_v"],
+            "show_meter": s["show_meter"], "reactions": s["reactions"], "screen_theme": s["screen_theme"],
+            "guide_on": s["guide_until"] > now, "guide_idle": s["guide_idle"], "guide_url": s["guide_url"]}
+
+
+def tick():
+    """Called by the screen page every half second."""
+    now = time.time()
+    with conn(True) as c:
+        s, e = get_settings(c), load_engine(c)
+        guide_on = s["guide_until"] > now
+        if s["running"]:
+            away = now - (e["last_seen"] or now)
+            if (away > 3 or guide_on) and e["phase"] in ("show", "gap"):
+                e["t0"] += away          # screen was closed, or the how-to guide is up: hold the clock
+            if not guide_on:
+                for _ in range(8):
+                    if not step(c, e, s, now):
+                        break
+        e["last_seen"] = now
+        if random.random() < 0.01:        # tidy old reactions now and then
+            c.execute("DELETE FROM reactions WHERE ts < ?", (now - 3600,))
+        save_engine(c, e)
+        return snapshot(c, e, s, now)
+
+
+def peek():
+    now = time.time()
+    with conn() as c:
+        return snapshot(c, load_engine(c), get_settings(c), now)
+
+
+def stats():
+    with conn() as c:
+        s = get_settings(c)
+        counts = {r["status"]: r["n"] for r in c.execute("SELECT status, COUNT(*) n FROM t GROUP BY status")}
+        e = load_engine(c)
+        eta = 0.0
+        for r in c.execute("SELECT pages FROM t WHERE status='queued'"):
+            eta += read_secs(json.loads(r["pages"]), s["pace"]) + s["gap"]
+        if e["phase"] == "show" and e["live_id"]:
+            live = get_t(c, e["live_id"])
+            eta += max(0, read_secs(json.loads(live["pages"]), s["pace"]) - elapsed_in(e, live, s, time.time()))
+    return {"received": sum(counts.values()), "queued": counts.get("queued", 0), "pending": counts.get("pending", 0),
+            "shown": counts.get("done", 0), "eta": eta}
+
+
+# --------------------------------------------------------------------------- #
+# Reactions and the how-to guide
+# --------------------------------------------------------------------------- #
+def send_reaction(kind):
+    """Returns 'ok', 'off' (switched off by the operator) or 'busy' (too many at once)."""
+    if kind not in REACTIONS:
+        return "bad"
+    now = time.time()
+    with conn(True) as c:
+        if not get_settings(c)["reactions"]:
+            return "off"
+        if c.execute("SELECT COUNT(*) FROM reactions WHERE ts > ?", (now - 1,)).fetchone()[0] >= 80:
+            return "busy"
+        c.execute("INSERT INTO reactions(kind, ts) VALUES(?,?)", (kind, now))
+    return "ok"
+
+
+def reactions_enabled():
+    with conn() as c:
+        return get_settings(c)["reactions"]
+
+
+def max_reaction_id():
+    with conn() as c:
+        return c.execute("SELECT COALESCE(MAX(id),0) FROM reactions").fetchone()[0]
+
+
+def new_reactions(after_id):
+    with conn() as c:
+        return [dict(r) for r in c.execute("SELECT id, kind FROM reactions WHERE id > ? ORDER BY id LIMIT 300", (after_id,))]
+
+
+def cmd_guide(on):
+    with conn(True) as c:
+        put_setting(c, "guide_until", 9e12 if on else 0)
+
+
+def cmd_guide_url():
+    url = st.session_state["set_guide_url"].strip()
+    if not re.match(r"^https?://[^\s\"'<>]+$", url):
+        url = ""
+    with conn(True) as c:
+        put_setting(c, "guide_url", url)
+
+
+# --------------------------------------------------------------------------- #
+# Admin tools: logo, delete password, backup, export, delete
+# --------------------------------------------------------------------------- #
+def sniff_image(b):
+    if b[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if b[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if b[:4] == b"RIFF" and b[8:12] == b"WEBP":
+        return "image/webp"
+    head = b[:2000].lstrip().lower()
+    if (head.startswith(b"<svg") or head.startswith(b"<?xml")) and b"<svg" in head:
+        return "image/svg+xml"
+    return None
+
+
+def save_logo(data):
+    mime = sniff_image(data)
+    if not mime:
+        return "Please choose a PNG, JPG, WebP or SVG image."
+    if len(data) > MAX_LOGO:
+        return "That image is over 600 KB. Please choose a smaller one."
+    with conn(True) as c:
+        c.execute("INSERT INTO assets(k,mime,data) VALUES('logo',?,?) "
+                  "ON CONFLICT(k) DO UPDATE SET mime=excluded.mime, data=excluded.data", (mime, data))
+        put_setting(c, "logo_v", time.time())
+    return None
+
+
+def clear_logo():
+    with conn(True) as c:
+        c.execute("DELETE FROM assets WHERE k='logo'")
+        put_setting(c, "logo_v", "0")
+
+
+@st.cache_data(show_spinner=False)
+def logo_uri(version):
+    if version in ("0", ""):
+        return ""
+    with conn() as c:
+        r = c.execute("SELECT mime,data FROM assets WHERE k='logo'").fetchone()
+    return f"data:{r['mime']};base64,{base64.b64encode(r['data']).decode()}" if r else ""
+
+
+def _hash_pw(pw, salt):
+    return hashlib.pbkdf2_hmac("sha256", pw.encode(), salt, 200_000).hex()
+
+
+def has_delete_pw():
+    with conn() as c:
+        return c.execute("SELECT 1 FROM settings WHERE k='del_pw'").fetchone() is not None
+
+
+def set_delete_pw(pw):
+    salt = secrets.token_bytes(16)
+    with conn(True) as c:
+        put_setting(c, "del_pw", f"{salt.hex()}${_hash_pw(pw, salt)}")
+
+
+def check_delete_pw(pw):
+    with conn() as c:
+        r = c.execute("SELECT v FROM settings WHERE k='del_pw'").fetchone()
+    if not r:
+        return False
+    salt_hex, digest = r["v"].split("$")
+    return hmac.compare_digest(_hash_pw(pw, bytes.fromhex(salt_hex)), digest)
+
+
+def backup_db():
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    path = os.path.join(BACKUP_DIR, time.strftime("testimonies-%Y%m%d-%H%M%S.db"))
+    src, dst = sqlite3.connect(DB_PATH), sqlite3.connect(path)
+    src.backup(dst)
+    dst.close()
+    src.close()
+    return path
+
+
+def delete_data(scope):
+    """Always saves a backup copy first. scope: 'done' (already shown) or 'all'."""
+    backup = backup_db()
+    with conn(True) as c:
+        if scope == "all":
+            c.execute("DELETE FROM t")
+            e = load_engine(c)
+            e.update(phase="idle", live_id=None, page_idx=0, t0=0, dur=0, last_name="")
+            save_engine(c, e)
+        else:
+            c.execute("DELETE FROM t WHERE status IN ('done','rejected')")
+    return backup
+
+
+def _safe_cell(v):
+    v = str(v)
+    return "'" + v if v[:1] in ("=", "+", "-", "@") else v
+
+
+def export_csv():
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["id", "received", "name", "category", "status", "words", "testimony"])
+    with conn() as c:
+        for r in c.execute("SELECT * FROM t ORDER BY id"):
+            w.writerow([r["id"], time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["created"] or 0)),
+                        _safe_cell(r["name"]), r["cat"], r["status"], r["words"], _safe_cell(r["text"])])
+    return buf.getvalue()
+
+
+# --------------------------------------------------------------------------- #
+# Backdrops: eleven scenes drawn with SVG and CSS (no image files needed)
+# --------------------------------------------------------------------------- #
+def _svg(inner):
+    return f'<svg viewBox="0 0 1600 900" preserveAspectRatio="xMidYMid slice">{inner}</svg>'
+
+
+def _stars(r, n, maxy):
+    return "".join(
+        f'<circle cx="{r.random() * 1600:.0f}" cy="{r.random() * maxy:.0f}" r="{r.random() * 1.6 + .4:.1f}" fill="#fff" '
+        f'class="tw" style="animation-duration:{r.random() * 4 + 2:.1f}s;animation-delay:-{r.random() * 5:.1f}s"/>'
+        for _ in range(n))
+
+
+def _ridge(y, amp, f, ph, fill, peaky=False):
+    d = f"M0 900L0 {y}"
+    for x in range(0, 1601, 16):
+        v = math.sin(x * f + ph) * amp + math.sin(x * f * 2.3 + ph * 1.7) * amp * .45
+        if peaky:
+            v = -abs(v) * 1.25
+        d += f"L{x} {y + v:.1f}"
+    return f'<path d="{d}L1600 900Z" fill="{fill}"/>'
+
+
+def _wave(y, amp, fill, cls):
+    d = f"M0 900L0 {y}"
+    for x in range(0, 3201, 20):
+        d += f"L{x} {y + math.sin(x * math.pi * 2 / 800) * amp:.1f}"
+    return f'<path class="{cls}" d="{d}L3200 900Z" fill="{fill}"/>'
+
+
+def _glow(pre, cx, cy, rad, col, op):
+    g = f"{pre}{cx}{cy}"
+    return (f'<defs><radialGradient id="{g}"><stop offset="0" stop-color="{col}" stop-opacity="{op}"/>'
+            f'<stop offset="1" stop-color="{col}" stop-opacity="0"/></radialGradient></defs>'
+            f'<circle cx="{cx}" cy="{cy}" r="{rad}" fill="url(#{g})"/>')
+
+
+def _acacia(tx, ty, s):
+    return (f'<g transform="translate({tx} {ty}) scale({s})" fill="#120a18">'
+            '<path d="M70 160C80 100 100 70 118 20L132 20C118 80 120 110 140 160Z"/>'
+            '<path d="M118 70C80 50 40 46 10 30L14 24C50 38 90 40 126 56Z"/>'
+            '<path d="M128 60C170 48 220 44 260 22L256 16C214 34 170 36 124 48Z"/>'
+            '<ellipse cx="130" cy="14" rx="150" ry="22"/><ellipse cx="20" cy="30" rx="90" ry="17"/>'
+            '<ellipse cx="250" cy="28" rx="100" ry="17"/></g>')
+
+
+def _beams(items, extra=""):
+    return "".join(
+        f'<div class="beam" style="left:{l}%;width:{w}vw;transform:rotate({a}deg);animation-delay:-{i * 1.3:.1f}s;{extra}"></div>'
+        for i, (l, a, w) in enumerate(items))
+
+
+def sc_sunrise(r):
+    return ("linear-gradient(180deg,#160f3a 0%,#5b2a73 28%,#c2506b 52%,#f59a55 72%,#ffd58a 88%)",
+            _svg(_glow("sr", 800, 640, 520, "#ffe3a8", .65) + '<g class="rise"><circle cx="800" cy="640" r="96" fill="#fff4cf"/></g>'
+                 + _ridge(660, 26, .006, 1, "rgba(190,70,110,.75)") + _ridge(720, 30, .005, 3, "#6a2b66")
+                 + _ridge(780, 22, .008, 5, "#2a1448") + _ridge(850, 16, .01, 2, "#130a2a")
+                 + '<path d="M300 220q14-12 28 0q14-12 28 0M380 160q10-9 20 0q10-9 20 0M1120 260q12-10 24 0q12-10 24 0" '
+                   'stroke="#2a1448" stroke-width="3" fill="none" opacity=".6"/>'))
+
+
+def sc_night(r):
+    return ("linear-gradient(180deg,#03030f 0%,#0b0b2e 55%,#1d1a55 100%)",
+            _svg(_stars(r, 170, 620) + _glow("nm", 1190, 200, 200, "#cfd6ff", .5)
+                 + '<circle cx="1190" cy="200" r="62" fill="#f6f1dd"/><circle cx="1170" cy="185" r="10" fill="#d9d2b8" opacity=".6"/>'
+                   '<circle cx="1210" cy="220" r="14" fill="#d9d2b8" opacity=".5"/>'
+                 + _ridge(760, 28, .006, 2, "#0c0a2a") + _ridge(830, 20, .009, 4, "#07061a")))
+
+
+def sc_ocean(r):
+    shimmer = "".join(
+        f'<ellipse class="shim" style="animation-delay:-{i * .4:.1f}s" cx="800" cy="{590 + i * 26}" rx="{110 - i * 10}" ry="4" fill="#ffd79a"/>'
+        for i in range(7))
+    return ("linear-gradient(180deg,#201046 0%,#7b2f7e 30%,#e8667a 50%,#ffb36b 62%)",
+            _svg(_glow("oc", 800, 570, 460, "#ffd79a", .6) + '<circle cx="800" cy="570" r="112" fill="#ffe6a8"/>'
+                 '<defs><linearGradient id="oc-sea" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8a3d7e"/>'
+                 '<stop offset="1" stop-color="#150f4a"/></linearGradient></defs><rect y="570" width="1600" height="330" fill="url(#oc-sea)"/>'
+                 + shimmer + _wave(640, 10, "rgba(40,20,90,.35)", "wv1") + _wave(720, 16, "rgba(25,14,80,.5)", "wv2")
+                 + _wave(800, 22, "rgba(12,8,50,.7)", "wv3")))
+
+
+def sc_stained(r):
+    return ("radial-gradient(circle at 50% 50%,#1a1030 0%,#07050f 75%)",
+            '<div class="rw"><i style="background:repeating-conic-gradient(#7c3aed 0 10deg,#db2777 10deg 20deg,#f59e0b 20deg 30deg,'
+            '#10b981 30deg 40deg,#0ea5e9 40deg 50deg,#a855f7 50deg 60deg);opacity:.85"></i>'
+            '<i style="background:repeating-radial-gradient(circle,rgba(6,4,16,.92) 0 5px,transparent 5px calc(150vmin/14))"></i>'
+            '<i style="background:repeating-conic-gradient(rgba(6,4,16,.92) 0 .5deg,transparent .5deg 10deg)"></i>'
+            '<i style="background:radial-gradient(circle,rgba(6,4,16,.95) 0 6%,transparent 7%)"></i>'
+            '<i style="background:radial-gradient(circle,transparent 0 38%,rgba(5,4,14,.96) 68%)"></i></div>')
+
+
+def sc_savanna(r):
+    return ("linear-gradient(180deg,#1c1240 0%,#6b2a5e 22%,#c9483f 45%,#f4893a 62%,#ffd27a 76%)",
+            _svg(_glow("sv", 1060, 600, 520, "#ffd8a0", .6) + '<circle cx="1060" cy="610" r="118" fill="#fff0b8"/>'
+                 + _ridge(700, 18, .006, 1, "#3a1830") + '<rect y="740" width="1600" height="160" fill="#1b0f1e"/>'
+                 + _acacia(330, 590, 1.25) + _acacia(1180, 660, .55)
+                 + '<path d="M600 250q14-11 28 0q14-11 28 0M680 200q10-8 20 0q10-8 20 0M740 270q9-7 18 0q9-7 18 0" '
+                   'stroke="#1b0f1e" stroke-width="3" fill="none" opacity=".7"/>'))
+
+
+def sc_aurora(r):
+    return ("linear-gradient(180deg,#02040f 0%,#061a2c 60%,#0a2a3a 100%)",
+            '<div class="blob" style="left:5%;top:10%;width:60vw;height:36vh;background:radial-gradient(ellipse,rgba(52,211,153,.75),transparent 70%)"></div>'
+            '<div class="blob" style="left:35%;top:4%;width:55vw;height:30vh;background:radial-gradient(ellipse,rgba(139,92,246,.7),transparent 70%);animation-delay:-8s"></div>'
+            '<div class="blob" style="left:-5%;top:28%;width:50vw;height:26vh;background:radial-gradient(ellipse,rgba(34,211,238,.55),transparent 70%);animation-delay:-14s"></div>'
+            + _svg(_stars(r, 150, 520) + _ridge(700, 70, .007, 2, "#03101c", True) + _ridge(800, 60, .01, 5, "#020812", True)))
+
+
+def sc_mist(r):
+    return ("linear-gradient(180deg,#27406f 0%,#6f83b4 35%,#e4a7b0 62%,#ffd9b0 80%)",
+            _svg(_glow("ms", 1100, 470, 420, "#fff0cf", .55) + _ridge(540, 70, .006, 1, "rgba(70,80,135,.6)", True)
+                 + _ridge(620, 70, .008, 3, "rgba(48,56,108,.75)", True) + _ridge(700, 60, .009, 5, "rgba(30,36,86,.88)", True)
+                 + _ridge(800, 44, .012, 7, "#14163a", True))
+            + '<div class="fog" style="top:50%"></div><div class="fog" style="top:64%;animation-delay:-14s;opacity:.7"></div>'
+              '<div class="fog" style="top:78%;animation-delay:-26s;opacity:.55"></div>')
+
+
+def sc_beams(r):
+    return ("radial-gradient(ellipse at 50% 0%,#6a431a 0%,#21143d 45%,#07050f 100%)",
+            _beams([(8, -22, 9), (22, -12, 12), (36, -5, 15), (48, 0, 9), (60, 6, 12), (73, 13, 15), (86, 22, 9)])
+            + _svg('<path d="M520 900V430Q520 150 800 60Q1080 150 1080 430V900" fill="none" stroke="rgba(255,222,150,.35)" stroke-width="3"/>'
+                   '<path d="M580 900V440Q580 200 800 120Q1020 200 1020 440V900" fill="none" stroke="rgba(255,222,150,.2)" stroke-width="2"/>'
+                   + _glow("bm", 800, 120, 300, "#ffe2a0", .5)))
+
+
+def sc_clouds(r):
+    def cloud(x, y, s, o, d):
+        return (f'<g class="drift" style="animation-duration:{d}s"><g transform="translate({x} {y}) scale({s})" fill="#fff" opacity="{o}">'
+                '<circle cx="0" cy="0" r="80"/><circle cx="90" cy="-24" r="100"/><circle cx="190" cy="0" r="84"/><circle cx="260" cy="14" r="60"/></g></g>')
+    body = (cloud(120, 260, 1.3, .9, 70) + cloud(900, 180, 1.6, .85, 90) + cloud(1250, 420, 1.1, .8, 60)
+            + cloud(400, 560, 1.5, .9, 80) + cloud(1000, 700, 1.8, .95, 100) + cloud(-100, 760, 1.4, .9, 65))
+    return ("linear-gradient(180deg,#1b3f8f 0%,#4f8de0 38%,#a9ccf5 62%,#ffe2b4 90%)",
+            '<div style="position:absolute;inset:0;background:radial-gradient(circle at 50% 12%,rgba(255,240,190,.85),transparent 48%)"></div>'
+            + _svg('<defs><filter id="cl-f"><feGaussianBlur stdDeviation="16"/></filter></defs><g filter="url(#cl-f)">' + body + '</g>'))
+
+
+def sc_meadow(r):
+    a, b = "", ""
+    for i in range(150):
+        x, y, h = r.random() * 1600, 780 + r.random() * 120, 40 + r.random() * 80
+        col = r.choice(["#d6b24a", "#b99a35", "#8e9b3a", "#e8c86a"])
+        d = (f'<path d="M{x:.0f} {y:.0f}q{r.random() * 8 - 4:.0f} -{h / 2:.0f} {r.random() * 16 - 8:.0f} -{h:.0f}" '
+             f'stroke="{col}" stroke-width="3" fill="none" stroke-linecap="round"/>')
+        if i % 2:
+            b += d
+        else:
+            a += d
+    return ("linear-gradient(180deg,#3b5aa8 0%,#f0a46b 40%,#ffe0a0 62%)",
+            _svg(_glow("md", 1200, 560, 480, "#fff2c0", .7) + '<circle cx="1200" cy="560" r="78" fill="#fffbe2"/>'
+                 + _ridge(620, 24, .006, 1, "#7f8f3e") + _ridge(690, 26, .007, 3, "#98973a") + _ridge(760, 20, .009, 5, "#a78a2a")
+                 + '<rect y="800" width="1600" height="100" fill="#6e5a1c"/>'
+                 + f'<g class="sway">{a}</g><g class="sway b">{b}</g>'))
+
+
+def sc_forest(r):
+    trunks = "".join(f'<rect x="{r.random() * 1600:.0f}" y="0" width="{18 + r.random() * 50:.0f}" height="900" fill="rgba(4,18,9,{.55 + r.random() * .4:.2f})"/>'
+                     for _ in range(16))
+    rays = _beams([(10, -14, 8), (30, -8, 10), (52, -2, 12), (72, 6, 14)],
+                  "background:linear-gradient(180deg,rgba(210,255,170,.5),rgba(210,255,170,0) 75%);")
+    return ("linear-gradient(180deg,#07210f 0%,#0f3a1c 50%,#0a2a14 100%)",
+            rays + _svg(trunks + _ridge(840, 14, .01, 2, "#04140a") + '<ellipse cx="800" cy="-20" rx="900" ry="120" fill="#04140a"/>'))
+
+
+SCENES = {"sunrise": sc_sunrise, "night": sc_night, "ocean": sc_ocean, "stained": sc_stained, "savanna": sc_savanna,
+          "aurora": sc_aurora, "mist": sc_mist, "beams": sc_beams, "clouds": sc_clouds, "meadow": sc_meadow, "forest": sc_forest}
+
+
+@lru_cache(maxsize=None)
+def scene_markup(name):
+    bg, inner = SCENES[name](random.Random(name))
+    return f'<div class="scene" style="background:{bg}">{inner}</div>'
+
+
+@lru_cache(maxsize=1)
+def motes_markup():
+    r = random.Random(7)
+    return "".join(
+        f'<i class="mote" style="left:{r.random() * 100:.1f}%;width:{r.random() * 4 + 2:.1f}px;height:{r.random() * 4 + 2:.1f}px;'
+        f'animation-duration:{r.random() * 18 + 14:.1f}s;animation-delay:-{r.random() * 30:.1f}s"></i>' for _ in range(34))
+
+
+@lru_cache(maxsize=4)
+def qr_svg(url):
+    try:
+        import segno
+        svg = segno.make(url, error="m").svg_inline(scale=1, border=1, dark="#171528", light="#ffffff")
+        m = re.match(r'<svg width="(\d+)" height="(\d+)"', svg)
+        if m:   # let the browser scale the code to fill its white card
+            svg = svg.replace(m.group(0), f'<svg viewBox="0 0 {m.group(1)} {m.group(2)}" shape-rendering="crispEdges"', 1)
+        return svg
+    except Exception:
+        return ""
+
+
+def bg_html(scene, prev, light=False):
+    under = f'<div class="bgL">{scene_markup(prev)}</div>' if prev and prev != scene and prev in SCENES else ""
+    return (f'{under}<div class="bgL fade">{scene_markup(scene)}</div><div class="motes">{motes_markup()}</div>'
+            f'<div class="scrim{" light" if light else ""}"></div>')
+
+
+def meter_html(counts):
+    total = sum(counts.values())
+    if not total:
+        return ""
+    allc = get_cats(False)
+    order = {k: i for i, k in enumerate(allc)}
+    ranked = sorted((k for k, n in counts.items() if n > 0), key=lambda k: (-counts[k], order.get(k, 99)))[:5]
+    top = counts[ranked[0]]
+    cells = "".join(
+        f'<div class="mc"><span class="ml">{_html.escape(cat_info(k, allc)[0])}</span><b>{counts[k]}</b>'
+        f'<i style="--w:{counts[k] / top * 100:.0f}%;--c:{cat_info(k, allc)[1]}"></i></div>' for k in ranked)
+    return f'<div class="meter"><span class="mt">{total} shared tonight</span>{cells}</div>'
+
+
+def guide_html(qr, media_url=""):
+    host = re.sub(r"^https?://", "", PUBLIC_URL)
+    if media_url:
+        tag = (f'<video class="gmedia" src="{_html.escape(media_url, quote=True)}" autoplay muted loop playsinline></video>'
+               if re.search(r"\.(mp4|webm|mov)(\?|$)", media_url, re.I)
+               else f'<img class="gmedia" src="{_html.escape(media_url, quote=True)}" alt="">')
+        return f'<div class="guide"><h2 class="gt">How to share your testimony</h2>{tag}</div>'
+    steps = [("Scan the code", "Point your phone camera at the QR code."),
+             ("Open the link", "Tap the link that appears on your phone."),
+             ("Type your testimony", "Write it in your own words, as long as you like."),
+             ("Tap send", "Your testimony joins the line and appears on this screen.")]
+    lis = "".join(f'<li class="gl{i + 1}"><b>{i + 1}</b><div><h3>{t}</h3><p>{d}</p></div></li>' for i, (t, d) in enumerate(steps))
+    form = ('<div class="gform"><h4>What has God done for you?</h4><div class="gta">'
+            '<span style="--w:100%"></span><span style="--w:92%"></span><span style="--w:58%"></span></div>'
+            '<div class="gsend">Send my testimony</div>')
+    return ('<div class="guide"><h2 class="gt">How to share your testimony</h2><div class="gbody"><div class="gph">'
+            f'<div class="gs gs1"><div class="gfr"><div class="gq">{qr}</div><i class="gbr a"></i><i class="gbr b"></i><i class="gbr c"></i><i class="gbr d"></i><span class="gscan"></span></div></div>'
+            f'<div class="gs gs2"><div class="glink"><small>Open link</small><b>{_html.escape(host)}</b></div><span class="gtap"></span></div>'
+            f'<div class="gs gs3">{form}</div></div>'
+            f'<div class="gs gs4">{form}<div class="gok"><i>✓</i>Thank you for sharing</div></div></div></div>'
+            f'<ol class="gsteps">{lis}</ol></div></div>')
+
+
+def stage_html(sn):
+    ph, inner = sn["phase"], ""
+    qr = qr_svg(f"{PUBLIC_URL}/?view=submit")
+    if ph == "show" and sn["live"]:
+        live, pages, i = sn["live"], sn["pages"], sn["page_idx"]
+        n, page = len(pages), sn["pages"][sn["page_idx"]]
+        text = ("“" if i == 0 else "") + _html.escape(page) + ("”" if i == n - 1 else "")
+        inner = (f'<div class="pgwrap {"pa" if i % 2 == 0 else "pb"}">'
+                 f'<p class="s-text" style="font-size:calc(var(--u)*{font_k(words(page))})">{text}</p>'
+                 f'<div class="s-name">– {_html.escape(live["name"])}</div></div>')
+    elif ph == "gap":
+        if sn["show_thanks"]:
+            who = sn["last_name"]
+            who = "friend" if not who or who == "Anonymous" else who.split()[0]
+            gap = max(sn["gap_dur"], 0.5)
+            dots = "".join(f'<i style="animation-delay:{gap * j / 4:.2f}s"></i>' for j in range(4))
+            inner = f'<div class="gapwrap"><p class="gapH">Thank you, {_html.escape(who)}.</p><div class="dots">{dots}</div></div>'
+    else:
+        big = f'<div class="idleQ">{qr}</div>' if sn["show_qr"] else ""
+        inner = ('<div class="gapwrap"><h2 class="idleH">Share what God has done</h2>'
+                 f'<p class="idleP">Scan the code and send your testimony</p>{big}</div>')
+
+    logo = logo_uri(sn["logo_v"])
+    head = (f'<img src="{logo}" alt="">' if logo else "") + \
+           (f'<h1>{_html.escape(sn["header"])}</h1>' if sn["header"] else "")
+    header = f'<header class="hdr">{head}</header>' if head else ""
+    corner = (f'<div class="qrc">{qr}<small>Scan to share</small></div>'
+              if sn["show_qr"] and ph in ("show", "gap") else "")
+    meter = meter_html(sn["counts"]) if sn["show_meter"] else ""
+    guide = guide_html(qr, sn["guide_url"]) if (sn["guide_on"] or (ph == "idle" and sn["guide_idle"])) else ""
+    light = " light" if sn["screen_theme"] == "light" else ""
+    return f'<div class="stage{light}"><div class="layer">{inner}</div>{header}{meter}{corner}{guide}</div>'
+
+
+def fx_html(sn):
+    """Floating reactions. Each one keeps its place in the animation even when the markup is refreshed."""
+    ss = st.session_state
+    if "rx_last" not in ss:
+        ss["rx_last"], ss["rx_live"] = max_reaction_id(), []
+    now = sn["now"]
+    if sn["reactions"]:
+        fresh = new_reactions(ss["rx_last"])
+        if fresh:
+            ss["rx_last"] = fresh[-1]["id"]
+        for r in (fresh if len(fresh) <= 10 else random.sample(fresh, 10)):   # never draw a flood
+            ss["rx_live"].append((r["id"], r["kind"], now))
+    else:
+        ss["rx_last"], ss["rx_live"] = max_reaction_id(), []
+    ss["rx_live"] = [x for x in ss["rx_live"] if now - x[2] < 4.4][-60:]
+    out = []
+    for rid, kind, born in ss["rx_live"]:
+        r = random.Random(rid)
+        out.append(f'<span class="fl" style="left:calc(var(--u)*{86 + r.random() * 10:.1f});font-size:calc(var(--u)*{4 + r.random() * 2.5:.1f});'
+                   f'--dx:calc(var(--u)*{(r.random() - .5) * 8:.1f});animation-delay:-{now - born:.2f}s">{REACTIONS[kind]}</span>')
+    return f'<div class="fxl">{"".join(out)}</div>'
+
+
+# --------------------------------------------------------------------------- #
+# Styles
+# --------------------------------------------------------------------------- #
+FONTS = "@import url('https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Manrope:wght@400;500;600;700;800&display=swap');"
+
+CSS_CHROME = FONTS + """
+header[data-testid="stHeader"],[data-testid="stToolbar"],[data-testid="stDecoration"],[data-testid="stStatusWidget"],
+[data-testid="stSidebar"],[data-testid="stSidebarCollapsedControl"],[data-testid="collapsedControl"],footer,#MainMenu{display:none!important}
+.stApp{background:#07060f;font-family:'Manrope',system-ui,sans-serif}
+[data-stale="true"]{opacity:1!important}
+"""
+
+CSS_SCREEN = """
+html,body,.stApp,[data-testid="stAppViewContainer"],[data-testid="stMain"],section.main{overflow:hidden!important;height:100vh!important;cursor:none}
+.block-container,[data-testid="stMainBlockContainer"]{padding:0!important;max-width:100%!important}
+[data-testid="stVerticalBlock"]{gap:0!important}
+[data-testid="stElementContainer"]{height:0!important;min-height:0!important;margin:0!important}
+:root{--gold:#f2b84b;--display:'Instrument Serif',Georgia,serif}
+.bgL{position:fixed;inset:0;overflow:hidden;z-index:1000}
+.bgL.fade{animation:fadein 1.4s both}
+.scene{position:absolute;inset:-4%;animation:kb 50s ease-in-out infinite alternate}
+.scene svg{position:absolute;inset:0;width:100%;height:100%}
+@keyframes kb{from{transform:scale(1)}to{transform:scale(1.1) translate(-1%,-1%)}}
+@keyframes fadein{from{opacity:0}to{opacity:1}}
+.tw{animation:tw 4s ease-in-out infinite}@keyframes tw{0%,100%{opacity:.25}50%{opacity:1}}
+.rise{animation:sunrise 40s ease-out forwards}@keyframes sunrise{from{transform:translateY(90px)}to{transform:none}}
+.wv1{animation:wv 22s linear infinite}.wv2{animation:wv 14s linear infinite}.wv3{animation:wv 9s linear infinite}
+@keyframes wv{to{transform:translateX(-1600px)}}
+.shim{transform-box:fill-box;transform-origin:center;animation:shim 3s ease-in-out infinite}
+@keyframes shim{0%,100%{transform:scaleX(.8);opacity:.5}50%{transform:scaleX(1.1);opacity:.9}}
+.drift{animation:drift 60s ease-in-out infinite alternate}@keyframes drift{from{transform:translateX(-260px)}to{transform:translateX(260px)}}
+.sway{transform-box:fill-box;transform-origin:50% 100%;animation:sway 5s ease-in-out infinite alternate}
+.sway.b{animation-duration:7s;animation-delay:-2s}@keyframes sway{from{transform:skewX(-3deg)}to{transform:skewX(3deg)}}
+.blob{position:absolute;filter:blur(70px);border-radius:50%;animation:blob 24s ease-in-out infinite alternate}
+@keyframes blob{from{transform:translate(-8vw,2vh) scale(1)}to{transform:translate(10vw,-4vh) scale(1.25)}}
+.fog{position:absolute;left:-30%;width:160%;height:16vh;filter:blur(24px);background:linear-gradient(90deg,transparent,rgba(255,255,255,.5),transparent);animation:fog 40s ease-in-out infinite alternate}
+@keyframes fog{to{transform:translateX(16%)}}
+.beam{position:absolute;top:-12%;height:140%;transform-origin:50% 0;filter:blur(8px);background:linear-gradient(180deg,rgba(255,226,150,.6),rgba(255,226,150,0) 78%);animation:pulse 9s ease-in-out infinite alternate}
+@keyframes pulse{from{opacity:.35}to{opacity:1}}
+.rw{position:absolute;left:50%;top:50%;width:150vmin;height:150vmin;margin:-75vmin 0 0 -75vmin;border-radius:50%;animation:spin 320s linear infinite}
+.rw i{position:absolute;inset:0;border-radius:50%}@keyframes spin{to{transform:rotate(360deg)}}
+.motes{position:fixed;inset:0;pointer-events:none;z-index:1001;overflow:hidden}
+.mote{position:absolute;bottom:-12px;border-radius:50%;background:rgba(255,226,160,.85);box-shadow:0 0 10px rgba(255,210,120,.9);animation:floatup linear infinite}
+@keyframes floatup{0%{transform:translateY(0);opacity:0}10%{opacity:.8}100%{transform:translateY(-112vh);opacity:0}}
+.scrim{position:fixed;inset:0;pointer-events:none;z-index:1002;
+ background:radial-gradient(ellipse 75% 70% at 50% 50%,rgba(5,4,14,.66) 0%,rgba(5,4,14,.42) 55%,rgba(5,4,14,.62) 100%),linear-gradient(180deg,rgba(5,4,14,.35),transparent 20%,transparent 80%,rgba(5,4,14,.5))}
+.stage{position:fixed;inset:0;z-index:1003;container-type:size;--u:min(1cqw,1.778cqh);color:#f6f1ff;font-family:'Manrope',sans-serif}
+.layer{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;
+ padding:calc(var(--u)*11) calc(var(--u)*10) calc(var(--u)*13);text-shadow:0 2px 28px rgba(0,0,0,.65)}
+.pgwrap,.gapwrap{display:flex;flex-direction:column;align-items:center}
+.pgwrap.pa{animation:riseA 1.1s cubic-bezier(.2,.7,.2,1) both}.pgwrap.pb{animation:riseB 1.1s cubic-bezier(.2,.7,.2,1) both}
+@keyframes riseA{from{opacity:0;transform:translateY(calc(var(--u)*1.4));filter:blur(8px)}to{opacity:1;transform:none;filter:none}}
+@keyframes riseB{from{opacity:0;transform:translateY(calc(var(--u)*1.4));filter:blur(8px)}to{opacity:1;transform:none;filter:none}}
+.s-text{font-family:var(--display);line-height:1.2;margin:0;max-width:calc(var(--u)*82);text-wrap:balance}
+.s-name{margin-top:calc(var(--u)*3);font-size:calc(var(--u)*2.2);font-weight:700;color:var(--gold);letter-spacing:.02em}
+.hdr{position:absolute;top:0;left:0;right:0;display:flex;align-items:center;justify-content:center;gap:calc(var(--u)*1.8);padding:calc(var(--u)*2.4) calc(var(--u)*4);text-shadow:0 2px 24px rgba(0,0,0,.7);z-index:2}
+.hdr img{height:calc(var(--u)*6.4);max-width:calc(var(--u)*18);object-fit:contain;display:block}
+.hdr h1{font-family:var(--display)!important;font-weight:400!important;font-size:calc(var(--u)*5.2)!important;line-height:1!important;margin:0!important;padding:0!important;color:#fff;letter-spacing:.01em!important}
+.qrc{position:absolute;right:calc(var(--u)*2.4);bottom:calc(var(--u)*2.4);width:calc(var(--u)*12.5);background:#fff;border-radius:calc(var(--u)*1.2);padding:calc(var(--u)*.9) calc(var(--u)*.9) calc(var(--u)*.7);text-align:center;box-shadow:0 0 calc(var(--u)*5) rgba(0,0,0,.45);text-shadow:none;z-index:2}
+.qrc svg{width:100%;height:auto;display:block}
+.qrc small{display:block;margin-top:calc(var(--u)*.5);font-weight:800;font-size:calc(var(--u)*1.1);color:#171528}
+.stage.light{color:#1a1530}
+.scrim.light{background:radial-gradient(ellipse 75% 70% at 50% 50%,rgba(255,255,255,.74) 0%,rgba(255,255,255,.54) 55%,rgba(255,255,255,.68) 100%),linear-gradient(180deg,rgba(255,255,255,.35),transparent 20%,transparent 80%,rgba(255,255,255,.5))}
+.stage.light .layer,.stage.light .hdr{text-shadow:0 1px 16px rgba(255,255,255,.8)}
+.stage.light .s-name{color:#8a5a00}
+.stage.light .hdr h1,.stage.light .gapH,.stage.light .idleH{color:#1a1530!important}
+.stage.light .idleP{color:#3b3560}
+.stage.light .dots i{background:rgba(26,21,48,.2)}
+.meter{position:absolute;left:50%;bottom:calc(var(--u)*2.4);transform:translateX(-50%);display:flex;align-items:center;gap:calc(var(--u)*2.4);padding:calc(var(--u)*1.1) calc(var(--u)*3);border-radius:99px;background:rgba(10,8,24,.58);backdrop-filter:blur(8px);text-shadow:none;z-index:2;white-space:nowrap;animation:fadein .8s both}
+.meter .mt{font-weight:700;font-size:calc(var(--u)*1.25);color:#cfc9ee;margin-right:calc(var(--u)*.4)}
+.mc{display:grid;grid-template-columns:1fr auto;column-gap:calc(var(--u)*.8);align-items:baseline;min-width:calc(var(--u)*8.4)}
+.mc .ml{font-size:calc(var(--u)*1.2);font-weight:700;color:#e9e4ff}
+.mc b{font-size:calc(var(--u)*1.45);font-weight:800;color:#fff}
+.mc i{grid-column:1/3;display:block;height:calc(var(--u)*.55);border-radius:9px;background:var(--c);width:var(--w);min-width:calc(var(--u)*.55);margin-top:calc(var(--u)*.4);transform-origin:left;animation:grow 1.1s ease-out both}
+@keyframes grow{from{transform:scaleX(0)}to{transform:scaleX(1)}}
+.stage.light .meter{background:rgba(255,255,255,.78)}
+.stage.light .meter .mt{color:#4a4570}.stage.light .mc .ml{color:#2b2650}.stage.light .mc b{color:#1a1530}
+.fxl{position:fixed;inset:0;z-index:1004;container-type:size;--u:min(1cqw,1.778cqh);pointer-events:none;overflow:hidden}
+.fl{position:absolute;bottom:calc(var(--u)*19);line-height:1;animation:flup 4.2s ease-out both}
+@keyframes flup{0%{transform:translate(0,0) scale(.6);opacity:0}8%{opacity:1}100%{transform:translate(var(--dx),calc(var(--u)*-42)) scale(1.35);opacity:0}}
+.guide{position:absolute;inset:0;z-index:5;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:calc(var(--u)*3.6);background:rgba(6,5,16,.9);backdrop-filter:blur(6px);animation:fadein .5s both;text-shadow:none}
+.gt{font-family:var(--display);font-weight:400;font-size:calc(var(--u)*5.4);margin:0;line-height:1;color:#fff}
+.gbody{display:flex;align-items:center;gap:calc(var(--u)*9)}
+.gmedia{max-width:calc(var(--u)*72);max-height:calc(var(--u)*38);border-radius:calc(var(--u)*2)}
+.gph{position:relative;width:calc(var(--u)*19);height:calc(var(--u)*34);border-radius:calc(var(--u)*3);background:#0a0818;box-shadow:0 0 0 calc(var(--u)*.5) #2b2750,0 calc(var(--u)*2) calc(var(--u)*6) rgba(0,0,0,.6);overflow:hidden}
+.gph .gs{position:absolute;inset:calc(var(--u)*.8);border-radius:calc(var(--u)*2.4);overflow:hidden;opacity:0;animation:gsfade 20s infinite}
+.gph .gs2{animation-delay:5s}.gph .gs3{animation-delay:10s}.gph .gs4{animation-delay:15s}
+@keyframes gsfade{0%{opacity:0}3%{opacity:1}22%{opacity:1}25%{opacity:0}100%{opacity:0}}
+.gs1{background:linear-gradient(160deg,#2a2342,#15122a)}
+.gfr{position:absolute;left:50%;top:46%;width:calc(var(--u)*13);height:calc(var(--u)*13);transform:translate(-50%,-50%)}
+.gq{position:absolute;inset:calc(var(--u)*1.2);background:#fff;padding:calc(var(--u)*.5);border-radius:calc(var(--u)*.7)}
+.gq svg{width:100%;height:100%;display:block}
+.gbr{position:absolute;width:calc(var(--u)*2.6);height:calc(var(--u)*2.6);border:calc(var(--u)*.35) solid #f2b84b}
+.gbr.a{left:0;top:0;border-right:0;border-bottom:0}.gbr.b{right:0;top:0;border-left:0;border-bottom:0}
+.gbr.c{left:0;bottom:0;border-right:0;border-top:0}.gbr.d{right:0;bottom:0;border-left:0;border-top:0}
+.gscan{position:absolute;left:0;right:0;height:calc(var(--u)*.35);background:#f2b84b;box-shadow:0 0 calc(var(--u)*1.5) #f2b84b;animation:gscan 1.8s ease-in-out infinite alternate}
+@keyframes gscan{from{top:6%}to{top:92%}}
+.gs2{background:linear-gradient(160deg,#241e44,#120f26)}
+.glink{position:absolute;left:8%;right:8%;top:20%;background:#fff;border-radius:calc(var(--u)*1.6);padding:calc(var(--u)*1.4);color:#171528;font-size:calc(var(--u)*1.2)}
+.glink small{display:block;color:#6a6585;font-weight:700}.glink b{display:block;font-size:calc(var(--u)*1.5);word-break:break-all}
+.gtap{position:absolute;right:20%;top:30%;width:calc(var(--u)*3.2);height:calc(var(--u)*3.2);border-radius:50%;background:rgba(242,184,75,.75);animation:gtap 1.3s ease-out infinite}
+@keyframes gtap{0%{transform:scale(.4);opacity:.95}100%{transform:scale(1.7);opacity:0}}
+.gform{position:absolute;inset:0;padding:calc(var(--u)*2.4) calc(var(--u)*1.7);display:flex;flex-direction:column;gap:calc(var(--u)*1.3);background:linear-gradient(180deg,#1f1944,#100d24)}
+.gform h4{font-family:var(--display);font-weight:400;font-size:calc(var(--u)*2.4);margin:0;line-height:1.05;color:#fff}
+.gta{background:#0f0c20;border-radius:calc(var(--u)*1.2);padding:calc(var(--u)*1.3);height:calc(var(--u)*13);display:flex;flex-direction:column;gap:calc(var(--u)*1)}
+.gta span{display:block;height:calc(var(--u)*.9);border-radius:9px;background:#8d86b8;width:var(--w)}
+.gs3 .gta span{width:0;animation:gtype 20s steps(14,end) infinite}
+.gs3 .gta span:nth-child(1){animation-delay:10.4s}.gs3 .gta span:nth-child(2){animation-delay:11.6s}.gs3 .gta span:nth-child(3){animation-delay:12.8s}
+@keyframes gtype{0%{width:0}6%{width:var(--w)}100%{width:var(--w)}}
+.gsend{margin-top:auto;text-align:center;font-weight:800;font-size:calc(var(--u)*1.5);padding:calc(var(--u)*1.3);border-radius:calc(var(--u)*1.4);background:linear-gradient(180deg,#ffd37a,#f2b84b);color:#2a1c00}
+.gs3 .gsend{opacity:.45}
+.gs4 .gsend{animation:gpress 20s infinite 15s}
+@keyframes gpress{0%,10%{transform:none}12%{transform:scale(.92);filter:brightness(.85)}16%,100%{transform:none}}
+.gok{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:calc(var(--u)*1.2);background:rgba(16,13,36,.95);font-family:var(--display);font-size:calc(var(--u)*2.6);color:#fff;opacity:0;animation:gok 20s infinite 15s;text-align:center;padding:calc(var(--u)*2)}
+.gok i{font-style:normal;display:grid;place-items:center;width:calc(var(--u)*5.5);height:calc(var(--u)*5.5);border-radius:50%;background:#f2b84b;color:#2a1c00;font-family:'Manrope',sans-serif;font-weight:800;font-size:calc(var(--u)*3)}
+@keyframes gok{0%,15%{opacity:0;transform:scale(.9)}19%,100%{opacity:1;transform:none}}
+.gsteps{list-style:none;margin:0;padding:0;display:grid;gap:calc(var(--u)*2.4);width:calc(var(--u)*40)}
+.gsteps li{display:flex;gap:calc(var(--u)*2);align-items:center;opacity:.4;animation:glit 20s infinite}
+.gsteps .gl2{animation-delay:5s}.gsteps .gl3{animation-delay:10s}.gsteps .gl4{animation-delay:15s}
+@keyframes glit{0%{opacity:.4}3%{opacity:1}22%{opacity:1}25%{opacity:.4}100%{opacity:.4}}
+.gsteps b{flex:none;width:calc(var(--u)*5);height:calc(var(--u)*5);border-radius:50%;display:grid;place-items:center;background:#f2b84b;color:#2a1c00;font-size:calc(var(--u)*2.4);font-weight:800}
+.gsteps h3{margin:0;font-family:var(--display);font-weight:400;font-size:calc(var(--u)*3.6);line-height:1;color:#fff}
+.gsteps p{margin:calc(var(--u)*.5) 0 0;font-size:calc(var(--u)*1.7);color:#cfc9ee}
+.stage.light .guide{background:rgba(255,255,255,.93)}
+.stage.light .gt,.stage.light .gsteps h3{color:#1a1530}.stage.light .gsteps p{color:#4a4570}
+.gapwrap{animation:gapin .3s ease-out both}@keyframes gapin{from{opacity:0;transform:scale(.96)}to{opacity:1;transform:none}}
+.gapH{font-family:var(--display);font-style:italic;font-size:calc(var(--u)*7);margin:0;font-weight:400}
+.dots{display:flex;gap:calc(var(--u)*1.2);margin-top:calc(var(--u)*3)}
+.dots i{width:calc(var(--u)*1.2);height:calc(var(--u)*1.2);border-radius:50%;background:rgba(255,255,255,.22);animation:doton .2s forwards}
+@keyframes doton{to{background:#f2b84b}}
+.idleH{font-family:var(--display);font-size:calc(var(--u)*8);line-height:1;margin:0;font-weight:400;color:#f6f1ff}
+.idleP{font-size:calc(var(--u)*2.3);color:#d6d0f3;margin:calc(var(--u)*1.6) 0 0}
+.idleQ{margin-top:calc(var(--u)*3.6);background:#fff;padding:calc(var(--u)*1.2);border-radius:calc(var(--u)*1.4);box-shadow:0 0 calc(var(--u)*8) rgba(242,184,75,.35)}
+.idleQ svg{width:calc(var(--u)*16);height:calc(var(--u)*16);display:block}
+@media (prefers-reduced-motion:reduce){.scene,.mote,.blob,.beam,.rw,.drift,.fog{animation:none!important}}
+"""
+
+THEME_DARK = ("--bg:#0b0a14;--ink:#f4efff;--muted:#b4aed6;--soft:rgba(255,255,255,.07);--soft2:rgba(255,255,255,.12);"
+              "--field:#0f0c20;--gold:#f2b84b;--chip:#262050;--glow1:rgba(139,92,246,.22);--glow2:rgba(242,184,75,.14);")
+THEME_LIGHT = ("--bg:#f6f3fc;--ink:#191633;--muted:#645f82;--soft:rgba(25,22,51,.06);--soft2:rgba(25,22,51,.1);"
+               "--field:#ffffff;--gold:#e0a21f;--chip:#e6e0f7;--glow1:rgba(139,92,246,.12);--glow2:rgba(242,184,75,.18);")
+
+
+def theme_css(mode):
+    if mode == "dark":
+        return ":root{" + THEME_DARK + "}"
+    if mode == "light":
+        return ":root{" + THEME_LIGHT + "}"
+    return ":root{" + THEME_DARK + "}@media (prefers-color-scheme: light){:root{" + THEME_LIGHT + "}}"
+
+
+def appearance():
+    return {"Auto": "auto", "Light": "light", "Dark": "dark"}.get(st.session_state.get("appearance", "Auto"), "auto")
+
+
+CSS_PAGES = """
+:root{--display:'Instrument Serif',Georgia,serif}
+.stApp{background:radial-gradient(900px 500px at 85% -10%,var(--glow1),transparent 60%),radial-gradient(700px 500px at -10% 10%,var(--glow2),transparent 60%),var(--bg)!important;color:var(--ink)}
+.stApp h1,.stApp h2,.stApp h3,.hero{font-family:var(--display)!important;font-weight:400!important;letter-spacing:0!important}
+.stApp h1,.stApp h2,.stApp h3,.stApp [data-testid="stMarkdownContainer"] p,.stApp [data-testid="stWidgetLabel"] *,.stApp [data-testid="stCaptionContainer"] *,
+.stApp [data-testid="stTab"] *,.stApp [data-testid="stRadio"] label *,.stApp [data-testid="stCheckbox"] label *,.stApp [data-testid="stToggle"] label *,
+.stApp [data-testid="stExpander"] summary *,.stApp [data-testid="stFileUploaderDropzone"] *,.stApp [data-testid="stSlider"] *,.stApp [data-testid="stAlertContainer"] *{color:var(--ink)!important}
+.hero{font-size:2.6rem;line-height:1.05;margin:.4rem 0 .2rem;color:var(--ink)}
+.sub{color:var(--muted);margin:0 0 1rem}
+.stTextArea textarea,.stTextInput input{background:var(--field)!important;border:0!important;border-radius:16px!important;color:var(--ink)!important;box-shadow:inset 0 0 0 1px var(--soft2)!important}
+.stTextArea textarea:focus,.stTextInput input:focus{box-shadow:0 0 0 3px rgba(242,184,75,.35)!important}
+[data-testid="stFileUploaderDropzone"]{background:var(--soft)!important;border-radius:16px!important}
+.stButton>button,.stDownloadButton>button{border:0;border-radius:14px;background:var(--soft2);color:var(--ink);font-weight:700}
+.stButton>button:hover,.stDownloadButton>button:hover{background:var(--soft2);filter:brightness(1.12);color:var(--ink)}
+.stButton>button[kind="primary"],.stDownloadButton>button[kind="primary"]{background:linear-gradient(180deg,#ffd37a,#f2b84b);color:#2a1c00;font-weight:800;padding:.7rem 1rem;border-radius:16px}
+.stButton>button:disabled{opacity:.4}
+[class*="st-key-rx_"] button{padding:.5rem 0;border-radius:20px}
+[class*="st-key-rx_"] button p{font-size:2rem;line-height:1.2}
+[data-baseweb="tab-highlight"]{background:var(--gold)!important}
+[data-testid="stPills"] button,[data-testid="stSegmentedControl"] button{border:0!important;border-radius:99px!important;background:var(--chip)!important;color:var(--ink)!important}
+[data-testid="stPills"] button[aria-checked="true"],[data-testid="stPills"] button[aria-pressed="true"]{background:#f2b84b!important;color:#2a1c00!important}
+.tile{background:var(--soft);border-radius:22px;padding:14px 18px}
+.tile b{font-family:var(--display);font-weight:400;font-size:2.2rem;display:block;line-height:1;color:var(--ink)}
+.tile span{color:var(--muted);font-size:.82rem}
+.now{background:rgba(242,184,75,.14);border-radius:22px;padding:14px 18px;margin:.4rem 0 1rem;color:var(--ink)}
+.dot{display:inline-grid;place-items:center;width:36px;height:36px;border-radius:50%;font-weight:800;color:#14102a}
+.who{font-weight:800;color:var(--ink)}.who small{color:var(--muted);font-weight:600;margin-left:6px}
+.snip{color:var(--muted);font-size:.9rem;margin:2px 0 0}
+.done{text-align:center;padding:2rem 0;color:var(--ink)}
+.done .hero{font-size:2.4rem}
+.pos{display:inline-block;background:var(--chip);border-radius:20px;padding:12px 26px;margin-top:.8rem;color:var(--ink)}
+.pos b{font-family:var(--display);font-weight:400;font-size:2.6rem;color:var(--gold);display:block;line-height:1}
+"""
+
+
+def inject(*blocks):
+    st.html("<style>" + "".join(blocks) + "</style>")
+
+
+# --------------------------------------------------------------------------- #
+# Page 1: phones
+# --------------------------------------------------------------------------- #
+def cmd_react(kind):
+    ss = st.session_state
+    if time.time() - ss.get("rx_t", 0) < 0.6:      # one tap at a time per phone
+        return
+    ss["rx_t"] = time.time()
+    ss["rx_status"] = send_reaction(kind)
+
+
+@st.fragment(run_every=8)
+def react_panel():
+    if not reactions_enabled():
+        st.caption("Reactions are paused for now. Please check back in a moment.")
+        return
+    st.caption("Tap to cheer. Your reaction floats up on the big screen.")
+    cols = st.columns(5)
+    for col, (kind, emoji) in zip(cols, REACTIONS.items()):
+        col.button(emoji, key=f"rx_{kind}", on_click=cmd_react, args=(kind,), use_container_width=True)
+        col.caption(REACTION_LABELS[kind])
+    if st.session_state.get("rx_status") == "busy":
+        st.caption("Lots of cheering at once! Try again in a moment.")
+
+
+def share_form():
+    ss = st.session_state
+    if ss.get("sent"):
+        r = ss["sent"]
+        if r["status"] == "pending":
+            note, extra = "Our team will take a quick look, then your testimony joins the line.", ""
+        else:
+            note = "Your testimony is in the line. Keep an eye on the screen."
+            extra = f'<div class="pos"><b>#{r["pos"]}</b><span>in line · about {fmt_secs(r["eta"])} to go</span></div>'
+        st.html(f'<div class="done"><div class="hero">Thank you for sharing</div><p class="sub">{note}</p>{extra}</div>')
+        if st.button("Share another"):
+            ss.pop("sent")
+            ss.pop("body", None)
+            st.rerun()
+        return
+
+    st.html('<div class="hero">What has God done for you?</div>'
+            f'<p class="sub">Share it in your own words, up to {MAX_WORDS} words. Long stories are shown in parts.</p>')
+    cats = get_cats()
+    options = list(cats)
+    if hasattr(st, "pills"):
+        cat = st.pills("Category", options, default=options[0], format_func=lambda k: cats[k][0], label_visibility="collapsed")
+    else:
+        cat = st.radio("Category", options, format_func=lambda k: cats[k][0], horizontal=True)
+    name = st.text_input("Your name (optional)", max_chars=30, placeholder="Leave blank to stay anonymous")
+    body = st.text_area("Your testimony", key="body", height=240, max_chars=6000,
+                        placeholder="Type or paste here. Tip: tap the microphone on your keyboard to speak it.")
+    n = words(body)
+    st.caption(f"{n} / {MAX_WORDS} words" + ("  ·  too long, please shorten it" if n > MAX_WORDS else ""))
+    wait = SEND_COOLDOWN - (time.time() - ss.get("last_sent", 0))
+    if st.button("Send my testimony", type="primary", use_container_width=True, disabled=n < 5 or n > MAX_WORDS):
+        if wait > 0:
+            st.warning(f"Please wait {int(wait) + 1} seconds before sending another.")
+        else:
+            ss["sent"] = add_testimony(name, body, cat or options[0])
+            ss["last_sent"] = time.time()
+            st.rerun()
+
+
+def view_submit():
+    inject(CSS_CHROME, theme_css(appearance()), CSS_PAGES, ".block-container{max-width:520px;padding-top:1.4rem}")
+    t_share, t_cheer = st.tabs(["Share a testimony", "Cheer 🙌"])
+    with t_share:
+        share_form()
+    with t_cheer:
+        react_panel()
+    st.radio("Appearance", ["Auto", "Light", "Dark"], horizontal=True, key="appearance")
+
+
+# --------------------------------------------------------------------------- #
+# Page 2: the full-screen display
+# --------------------------------------------------------------------------- #
+def view_screen():
+    inject(CSS_CHROME, CSS_SCREEN)
+
+    @st.fragment(run_every=0.5)
+    def loop():
+        sn = tick()
+        st.html(bg_html(sn["scene"], sn["prev_scene"], sn["screen_theme"] == "light"))
+        st.html(stage_html(sn))
+        st.html(fx_html(sn))
+
+    loop()
+
+
+# --------------------------------------------------------------------------- #
+# Page 3: the operator console
+# --------------------------------------------------------------------------- #
+def cmd_text(key, state_key):
+    with conn(True) as c:
+        put_setting(c, key, st.session_state[state_key].strip())
+
+
+def view_operator():
+    inject(CSS_CHROME, theme_css(appearance()), CSS_PAGES, ".block-container{max-width:1100px;padding-top:1.6rem}")
+    if OPERATOR_PIN and not st.session_state.get("op_ok"):
+        st.html('<div class="hero">Operator console</div><p class="sub">Enter the PIN to continue.</p>')
+        pin = st.text_input("PIN", type="password", label_visibility="collapsed")
+        if pin and hmac.compare_digest(pin, OPERATOR_PIN):
+            st.session_state["op_ok"] = True
+            st.rerun()
+        return
+
+    st.html('<div class="hero">Operator console</div><p class="sub">Open <b>?view=screen</b> on the projector computer. '
+            'This page only controls it.</p>')
+    with conn() as c:
+        s = get_settings(c)
+    tab_q, tab_s, tab_c, tab_d = st.tabs(["Queue", "Screen", "Categories", "Data"])
+    with tab_q:
+        queue_tab(s)
+    with tab_s:
+        screen_tab(s)
+    with tab_c:
+        categories_tab()
+    with tab_d:
+        data_tab()
+    st.radio("Appearance", ["Auto", "Light", "Dark"], horizontal=True, key="appearance")
+
+
+def queue_tab(s):
+    guide_active = s["guide_until"] > time.time()
+    a, b, g, c1, c2 = st.columns(5)
+    a.button("Pause" if s["running"] else "Go live", on_click=cmd_toggle_run, use_container_width=True, type="primary")
+    b.button("Next testimony", on_click=cmd_skip, use_container_width=True)
+    g.button("Hide guide" if guide_active else "Show how-to guide", on_click=cmd_guide, args=(not guide_active,),
+             use_container_width=True, help="Plays the animated guide on the screen. The queue waits while it is showing.")
+    c1.button("Approve all waiting", on_click=cmd_approve_all, use_container_width=True)
+    c2.button("Load test: add 100", on_click=cmd_load_test, use_container_width=True)
+
+    gc, pc, tc, rc = st.columns([2, 2, 1.3, 1.3])
+    gc.slider("Pause between testimonies (seconds)", 1, 10, int(s["gap"]), key="set_gap",
+              on_change=cmd_setting, args=("gap", "set_gap"))
+    pc.select_slider("Reading pace (words per second)", options=[2.0, 2.4, 2.8, 3.2, 3.6], value=s["pace"], key="set_pace",
+                     on_change=cmd_setting, args=("pace", "set_pace"))
+    tc.toggle("Approve automatically", value=s["auto"], key="set_auto", on_change=cmd_setting, args=("auto", "set_auto", bool))
+    rc.toggle("Reactions", value=s["reactions"], key="set_rx", on_change=cmd_setting, args=("reactions", "set_rx", bool),
+              help="Switch off if the Wi-Fi gets busy. Phones stop sending reactions straight away.")
+
+    @st.fragment(run_every=2)
+    def live_panel():
+        sn, stt = peek(), stats()
+        cols = st.columns(4)
+        for col, (num, label) in zip(cols, [(stt["received"], "received"), (stt["queued"], "waiting"),
+                                            (stt["shown"], "shown"), (fmt_secs(stt["eta"]), "to clear the line")]):
+            col.html(f'<div class="tile"><b>{num}</b><span>{label}</span></div>')
+
+        if sn["live"]:
+            lv = sn["live"]
+            st.html(f'<div class="now"><div class="who">On screen: {_html.escape(lv["name"])}'
+                    f'<small>part {sn["page_idx"] + 1} of {len(sn["pages"])} · {lv["words"]} words</small></div>'
+                    f'<p class="snip">{_html.escape(lv["text"][:200])}…</p></div>')
+        else:
+            msg = "Pause in progress" if sn["phase"] == "gap" else "Nothing on screen. Waiting for testimonies."
+            if sn["guide_on"]:
+                msg = "The how-to guide is showing. The queue is waiting."
+            st.html(f'<div class="now"><div class="who">{msg}</div></div>')
+
+        with conn() as c:
+            pend = [dict(r) for r in c.execute("SELECT * FROM t WHERE status='pending' ORDER BY sort_key LIMIT 20")]
+            queue = [dict(r) for r in c.execute("SELECT * FROM t WHERE status='queued' ORDER BY sort_key,id LIMIT 25")]
+        if pend:
+            st.subheader(f"Needs review ({stt['pending']})")
+            rows(pend, "pend")
+        st.subheader(f"Up next ({stt['queued']})")
+        if queue:
+            rows(queue, "q")
+            if stt["queued"] > len(queue):
+                st.caption(f"+ {stt['queued'] - len(queue)} more waiting, all safely in order")
+        else:
+            st.caption("The line is empty. New testimonies appear here the moment they are sent.")
+
+    live_panel()
+
+
+def screen_tab(s):
+    st.text_input("Header shown at the top of the screen", value=s["header"], max_chars=40, key="set_header",
+                  help="Leave it empty to hide the header.", on_change=cmd_text, args=("header", "set_header"))
+    st.radio("Screen look", ["dark", "light"], index=0 if s["screen_theme"] == "dark" else 1, horizontal=True,
+             format_func=str.title, key="set_theme", on_change=cmd_text, args=("screen_theme", "set_theme"))
+    st.toggle("Show the QR code on the screen", value=s["show_qr"], key="set_qr",
+              on_change=cmd_setting, args=("show_qr", "set_qr", bool))
+    st.toggle("Show the ranking meter (which kinds of testimonies are most common tonight)", value=s["show_meter"], key="set_meter",
+              on_change=cmd_setting, args=("show_meter", "set_meter", bool))
+    st.toggle("Show a short thank-you between testimonies", value=s["show_thanks"], key="set_thanks",
+              on_change=cmd_setting, args=("show_thanks", "set_thanks", bool))
+
+    st.subheader("How-to guide")
+    st.caption("An animated guide (scan, open the link, type, send). Show it from the Queue tab at the start or any time. "
+               "The queue waits while it is showing.")
+    st.toggle("Also play the guide whenever the line is empty", value=s["guide_idle"], key="set_guide_idle",
+              on_change=cmd_setting, args=("guide_idle", "set_guide_idle", bool))
+    st.text_input("Use my own video or GIF instead (optional web link, .mp4 / .webm / .gif)", value=s["guide_url"],
+                  key="set_guide_url", on_change=cmd_guide_url, placeholder="https://…")
+
+    st.subheader("Logo")
+    uri = logo_uri(s["logo_v"])
+    if uri:
+        st.html(f'<img src="{uri}" alt="Current logo" style="height:64px;max-width:240px;object-fit:contain;'
+                'background:rgba(128,128,160,.15);border-radius:14px;padding:6px">')
+    gen = st.session_state.get("logo_gen", 0)
+    up = st.file_uploader("Upload a logo (PNG, JPG, WebP or SVG, up to 600 KB)",
+                          type=["png", "jpg", "jpeg", "webp", "svg"], key=f"logo_up_{gen}")
+    left, right = st.columns(2)
+    if up is not None and left.button("Use this logo", type="primary", use_container_width=True):
+        err = save_logo(up.getvalue())
+        if err:
+            st.error(err)
+        else:
+            st.session_state["logo_gen"] = gen + 1
+            st.rerun()
+    if uri and right.button("Remove logo", use_container_width=True):
+        clear_logo()
+        st.rerun()
+
+
+def categories_tab():
+    ss = st.session_state
+    st.caption("People pick one of these when they send a testimony, and the ranking meter on the screen counts them. "
+               "A hidden category disappears from phones, but its testimonies stay. A category with testimonies can be hidden, not deleted.")
+    if ss.get("cat_msg"):
+        st.info(ss.pop("cat_msg"))
+    usage = category_usage()
+    with conn() as c:
+        cats = c.execute("SELECT * FROM categories ORDER BY sort, rowid").fetchall()
+    for r in cats:
+        k, n = r["key"], usage.get(r["key"], 0)
+        c1, c2, c3, c4, c5 = st.columns([3, 0.9, 1.1, 0.7, 1.1], vertical_alignment="center")
+        c1.text_input("Name", value=r["label"], key=f"cl_{k}", label_visibility="collapsed", max_chars=24,
+                      on_change=cmd_cat_edit, args=(k,), help=f"{n} testimonies use this category")
+        c2.color_picker("Colour", value=r["color"], key=f"cc_{k}", label_visibility="collapsed",
+                        on_change=cmd_cat_edit, args=(k,))
+        c3.checkbox("Show", value=bool(r["active"]), key=f"ca_{k}", on_change=cmd_cat_edit, args=(k,))
+        c4.button("↑", key=f"cu_{k}", on_click=cmd_cat_move, args=(k,), help="Move up")
+        c5.button("Delete", key=f"cd_{k}", on_click=cmd_cat_delete, args=(k,), disabled=n > 0,
+                  help="Only categories with no testimonies can be deleted. Untick Show to hide it instead." if n else "Delete this category")
+    st.subheader("Add a category")
+    a, b, c = st.columns([3, 0.9, 1.6], vertical_alignment="center")
+    a.text_input("New category name", key="new_cat_name", max_chars=24, placeholder="e.g. Family restored",
+                 label_visibility="collapsed")
+    b.color_picker("New colour", value="#f472b6", key="new_cat_color", label_visibility="collapsed")
+    c.button("Add category", type="primary", on_click=cmd_cat_add, use_container_width=True)
+
+
+def data_tab():
+    stt = stats()
+    st.html(f'<p class="sub">{stt["received"]} testimonies are saved in the database · {stt["shown"]} already shown.</p>')
+    st.download_button("Download everything as CSV", export_csv(), file_name="testimonies.csv", mime="text/csv")
+    st.caption(f"Database file: {os.path.abspath(DB_PATH)}")
+
+    st.subheader("Delete testimonies")
+    ss = st.session_state
+    if not has_delete_pw():
+        st.caption("Nothing can be deleted until a delete password is set.")
+        p1 = st.text_input("New delete password", type="password", key="dp1")
+        p2 = st.text_input("Type it again", type="password", key="dp2")
+        if st.button("Set delete password", type="primary"):
+            if len(p1) < 4:
+                st.error("Use at least 4 characters.")
+            elif p1 != p2:
+                st.error("The two passwords do not match.")
+            else:
+                set_delete_pw(p1)
+                st.rerun()
+        return
+
+    locked = ss.get("del_locked_until", 0) - time.time()
+    scope = st.radio("What should be deleted?", ["Testimonies already shown", "Everything"], key="del_scope")
+    pw = st.text_input("Delete password", type="password", key="del_pw_in")
+    sure = st.checkbox("Yes, delete. A backup copy is saved first.", key="del_sure")
+    if locked > 0:
+        st.error(f"Too many wrong passwords. Try again in {int(locked) + 1} seconds.")
+    elif st.button("Delete", type="primary", disabled=not (pw and sure)):
+        if check_delete_pw(pw):
+            ss["del_fails"] = 0
+            path = delete_data("all" if scope == "Everything" else "done")
+            st.success(f"Deleted. A backup was saved to {path}")
+        else:
+            ss["del_fails"] = ss.get("del_fails", 0) + 1
+            if ss["del_fails"] >= 5:
+                ss["del_locked_until"] = time.time() + 60
+                ss["del_fails"] = 0
+            st.error("That password is not right.")
+    with st.expander("Change the delete password"):
+        old = st.text_input("Current password", type="password", key="cp0")
+        n1 = st.text_input("New password", type="password", key="cp1")
+        n2 = st.text_input("New password again", type="password", key="cp2")
+        if st.button("Change password"):
+            if not check_delete_pw(old):
+                st.error("The current password is not right.")
+            elif len(n1) < 4 or n1 != n2:
+                st.error("Use at least 4 characters, and type the new password twice the same way.")
+            else:
+                set_delete_pw(n1)
+                st.success("Password changed.")
+
+
+def rows(items, kind):
+    allc = get_cats(False)
+    for it in items:
+        label, color = cat_info(it["cat"], allc)
+        left, mid, b1, b2 = st.columns([0.5, 6, 0.9, 0.9], vertical_alignment="center")
+        left.html(f'<span class="dot" style="background:{color}">{it["name"][:1].upper()}</span>')
+        mid.html(f'<div class="who">{_html.escape(it["name"])}<small>{_html.escape(label)} · {it["words"]} words</small></div>'
+                 f'<p class="snip">{_html.escape(it["text"][:140])}{"…" if len(it["text"]) > 140 else ""}</p>')
+        if kind == "q":
+            b1.button("↑", key=f"f{it['id']}", help="Move to the front", on_click=cmd_front, args=(it["id"],))
+            b2.button("✕", key=f"r{it['id']}", help="Remove", on_click=cmd_set_status, args=(it["id"], "rejected"))
+        else:
+            b1.button("✓", key=f"a{it['id']}", help="Approve", on_click=cmd_set_status, args=(it["id"], "queued"))
+            b2.button("✕", key=f"x{it['id']}", help="Reject", on_click=cmd_set_status, args=(it["id"], "rejected"))
+
+
+# --------------------------------------------------------------------------- #
+# Router
+# --------------------------------------------------------------------------- #
+def landing():
+    inject(CSS_CHROME, theme_css("auto"), CSS_PAGES, ".block-container{max-width:520px;padding-top:3rem}")
+    st.html('<div class="hero">Testimony Wall</div><p class="sub">Choose a page.</p>')
+    for label, view in [("Send a testimony (phones)", "submit"), ("Full-screen display (projector)", "screen"),
+                        ("Operator console (media desk)", "operator")]:
+        st.html(f'<p><a href="?view={view}" target="_self" style="color:#f2b84b;font-weight:700">{label}</a></p>')
+
+
+def main():
+    view = st.query_params.get("view", "")
+    {"submit": view_submit, "screen": view_screen, "operator": view_operator}.get(view, landing)()
+
+
+if __name__ == "__main__":
+    main()
