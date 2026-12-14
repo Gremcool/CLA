@@ -37,6 +37,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ven
 
 import streamlit as st
 
+from core import (BLOCKED, DEFAULT_CATS, DEFAULTS, MAX_WORDS, PAGE_WORDS, REACTION_LABELS, REACTIONS, SCHEMA,
+                  SEND_COOLDOWN, ensure_db, is_flagged, paginate, queue_estimate, read_settings, words)
+
 st.set_page_config(
     page_title="Testimony Wall",
     page_icon="🕊️",
@@ -58,24 +61,9 @@ DB_PATH = _secret("TESTIMONY_DB", "testimonies.db")
 PUBLIC_URL = _secret("PUBLIC_URL", "http://localhost:8501").rstrip("/")
 OPERATOR_PIN = _secret("OPERATOR_PIN", "")
 
-MAX_WORDS = 600          # longest testimony people may send
-PAGE_WORDS = 36          # a long testimony is shown in parts of about this size
 MAX_LOGO = 600 * 1024    # largest logo file the admin can upload
 BACKUP_DIR = _secret("BACKUP_DIR", "backups")
-SEND_COOLDOWN = 20       # seconds a phone must wait before sending another
-BLOCKED = {"fuck", "shit", "bitch", "damn"}   # anything with these waits for review; edit freely
 
-# The starting categories. The admin can rename, recolour, hide, reorder, add and delete them
-# in the Categories tab; after the first start they live in the database, not here.
-DEFAULT_CATS = [
-    ("healing", "Healing", "#34d399"),
-    ("provision", "Provision", "#fbbf24"),
-    ("salvation", "Salvation", "#fb7185"),
-    ("breakthrough", "Breakthrough", "#a78bfa"),
-    ("thanks", "Thanksgiving", "#38bdf8"),
-    ("protection", "Protection", "#60a5fa"),
-    ("promotion", "Promotion", "#f472b6"),
-]
 MAX_CATS = 12
 POOLS = {
     "healing": ["sunrise", "meadow", "mist", "forest", "clouds"],
@@ -86,49 +74,16 @@ POOLS = {
     "protection": ["mist", "forest", "stained", "beams", "night"],
     "promotion": ["sunrise", "clouds", "meadow", "savanna", "aurora"],
 }   # categories the admin adds themselves use any backdrop
-REACTIONS = {"smile": "😊", "clap": "👏", "love": "❤️", "hallelujah": "🙌", "wow": "😮"}
-REACTION_LABELS = {"smile": "Smile", "clap": "Clap", "love": "Love it", "hallelujah": "Hallelujah", "wow": "Wow"}
-DEFAULTS = {"gap": "2", "pace": "2.8", "auto": "1", "running": "1",
-            "header": "Testimony", "show_qr": "1", "show_thanks": "1", "logo_v": "0",
-            "show_meter": "1", "reactions": "1", "screen_theme": "dark",
-            "guide_until": "0", "guide_idle": "0", "guide_url": ""}
-
 # --------------------------------------------------------------------------- #
 # Database
 # --------------------------------------------------------------------------- #
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS t(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, text TEXT, cat TEXT, status TEXT,
-  sort_key REAL, words INTEGER, pages TEXT, scene TEXT, created REAL, test INTEGER DEFAULT 0);
-CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
-CREATE TABLE IF NOT EXISTS assets(k TEXT PRIMARY KEY, mime TEXT, data BLOB);
-CREATE TABLE IF NOT EXISTS reactions(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, ts REAL);
-CREATE TABLE IF NOT EXISTS categories(key TEXT PRIMARY KEY, label TEXT, color TEXT, sort INTEGER, active INTEGER);
-CREATE TABLE IF NOT EXISTS engine(
-  id INTEGER PRIMARY KEY CHECK(id=1), phase TEXT, live_id INTEGER, page_idx INTEGER,
-  t0 REAL, dur REAL, gap_dur REAL, last_name TEXT, scene TEXT, prev_scene TEXT,
-  paused_at REAL, last_seen REAL);
-CREATE INDEX IF NOT EXISTS t_status ON t(status, sort_key);
-INSERT OR IGNORE INTO engine VALUES(1,'idle',NULL,0,0,0,2,'','night','',0,0);
-"""
 ENGINE_COLS = ["phase", "live_id", "page_idx", "t0", "dur", "gap_dur",
                "last_name", "scene", "prev_scene", "paused_at", "last_seen"]
 
 
 @st.cache_resource
 def init_db():
-    c = sqlite3.connect(DB_PATH, timeout=15)
-    c.execute("PRAGMA journal_mode=WAL")
-    c.executescript(SCHEMA)
-    if "test" not in [r[1] for r in c.execute("PRAGMA table_info(t)")]:      # databases made before the simulator existed
-        c.execute("ALTER TABLE t ADD COLUMN test INTEGER DEFAULT 0")
-    if not c.execute("SELECT 1 FROM settings WHERE k='cats_seeded'").fetchone():   # first start (or first start after this update)
-        for i, (k, label, color) in enumerate(DEFAULT_CATS):
-            c.execute("INSERT OR IGNORE INTO categories VALUES(?,?,?,?,1)", (k, label, color, i))
-        c.execute("INSERT INTO settings(k,v) VALUES('cats_seeded','1')")
-    c.commit()
-    c.close()
-    return True
+    return ensure_db(DB_PATH)
 
 
 @contextmanager
@@ -151,15 +106,7 @@ def conn(write=False):
 
 
 def get_settings(c):
-    d = {**DEFAULTS, **{r["k"]: r["v"] for r in c.execute("SELECT k,v FROM settings")}}
-    return {"gap": float(d["gap"]), "pace": float(d["pace"]),
-            "auto": d["auto"] == "1", "running": d["running"] == "1",
-            "header": d["header"], "show_qr": d["show_qr"] == "1",
-            "show_thanks": d["show_thanks"] == "1", "logo_v": d["logo_v"],
-            "show_meter": d["show_meter"] == "1", "reactions": d["reactions"] == "1",
-            "screen_theme": d["screen_theme"] if d["screen_theme"] in ("dark", "light") else "dark",
-            "guide_until": float(d["guide_until"] or 0), "guide_idle": d["guide_idle"] == "1",
-            "guide_url": d["guide_url"]}
+    return read_settings(c)
 
 
 def put_setting(c, k, v):
@@ -275,42 +222,6 @@ def cmd_cat_delete(key):
 # --------------------------------------------------------------------------- #
 # Text helpers: counting words and splitting long testimonies into parts
 # --------------------------------------------------------------------------- #
-def words(text):
-    return len(text.split())
-
-
-def paginate(text):
-    paras = [p.strip() for p in re.split(r"\n+", text) if p.strip()]
-    sents = []
-    for p in paras:
-        for m in re.findall(r"[^.!?]+[.!?]+[\"”’']*\s*|[^.!?]+$", p) or [p]:
-            if m.strip():
-                sents.append(m.strip())
-    pieces = []
-    for s in sents:
-        w = s.split()
-        if len(w) <= 60:
-            pieces.append(s)
-        else:
-            pieces += [" ".join(w[i:i + 40]) for i in range(0, len(w), 40)]
-    total = sum(words(s) for s in pieces)
-    n = max(1, -(-total // PAGE_WORDS))
-    target = -(-total // n)
-    pages, cur, cw = [], [], 0
-    for s in pieces:
-        w = words(s)
-        if cur and cw + w > target * 1.15 and len(pages) < n - 1:
-            pages.append(" ".join(cur))
-            cur, cw = [], 0
-        cur.append(s)
-        cw += w
-    if cur:
-        pages.append(" ".join(cur))
-    if len(pages) > 1 and words(pages[-1]) < 15:      # avoid a tiny last part
-        pages[-2] += " " + pages.pop()
-    return pages or [text]
-
-
 def page_secs(page, pace):
     return max(5.0, words(page) / pace + 2.2)
 
@@ -334,7 +245,7 @@ def font_k(w):
 def add_testimony(name, text, cat):
     text = text.strip()
     name = (name or "").strip()[:30] or "Anonymous"
-    flagged = any(w in re.findall(r"[a-z']+", text.lower()) for w in BLOCKED)
+    flagged = is_flagged(text)
     valid = get_cats()
     if cat not in valid:
         cat = next(iter(valid), "healing")
@@ -351,17 +262,13 @@ def add_testimony(name, text, cat):
 
 
 def queue_position(c, tid, s):
-    rows = c.execute("SELECT id,pages FROM t WHERE status='queued' ORDER BY sort_key,id").fetchall()
-    eta, pos = 0.0, 0
-    for i, r in enumerate(rows):
-        if r["id"] == tid:
-            pos = i + 1
-            break
-        eta += read_secs(json.loads(r["pages"]), s["pace"]) + s["gap"]
-    if not pos:
+    """(position in line, rough seconds to wait). Uses totals, so it stays fast with thousands waiting."""
+    row = c.execute("SELECT status FROM t WHERE id=?", (tid,)).fetchone()
+    if not row or row[0] != "queued":
         return 0, 0
+    pos, eta = queue_estimate(c, tid, s["pace"], s["gap"])
     e = load_engine(c)
-    if e["phase"] == "show" and e["live_id"]:
+    if e["phase"] == "show" and e["live_id"]:                       # plus what is left of the testimony on screen
         live = get_t(c, e["live_id"])
         left = read_secs(json.loads(live["pages"]), s["pace"]) - elapsed_in(e, live, s, time.time())
         eta += max(0, left) + s["gap"]
@@ -637,7 +544,7 @@ def max_reaction_id():
 
 def new_reactions(after_id):
     with conn() as c:
-        return [dict(r) for r in c.execute("SELECT id, kind FROM reactions WHERE id > ? ORDER BY id LIMIT 300", (after_id,))]
+        return [dict(r) for r in c.execute("SELECT id, kind, COALESCE(n, 1) AS n FROM reactions WHERE id > ? ORDER BY id LIMIT 300", (after_id,))]
 
 
 def cmd_guide(on):
@@ -1078,8 +985,9 @@ def fx_html(sn):
         fresh = new_reactions(ss["rx_last"])
         if fresh:
             ss["rx_last"] = fresh[-1]["id"]
-        for r in (fresh if len(fresh) <= 10 else random.sample(fresh, 10)):   # never draw a flood
-            ss["rx_live"].append((r["id"], r["kind"], now))
+        taps = [(r["id"] * 10 + i, r["kind"]) for r in fresh for i in range(min(r["n"], 6))]
+        for rid, kind in (taps if len(taps) <= 10 else random.sample(taps, 10)):   # never draw a flood
+            ss["rx_live"].append((rid, kind, now))
     else:
         ss["rx_last"], ss["rx_live"] = max_reaction_id(), []
     ss["rx_live"] = [x for x in ss["rx_live"] if now - x[2] < 4.4][-60:]
@@ -1705,7 +1613,7 @@ def landing():
 
 def main():
     view = st.query_params.get("view", "")
-    {"submit": view_submit, "screen": view_screen, "operator": view_operator}.get(view, landing)()
+    {"submit": view_submit, "classic": view_submit, "screen": view_screen, "operator": view_operator}.get(view, landing)()
 
 
 if __name__ == "__main__":

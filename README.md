@@ -1,28 +1,46 @@
-# Testimony Wall (Streamlit)
+# Testimony Wall
+
+Two programs run together, started by one command:
 
     pip install -r requirements.txt
-    PUBLIC_URL=https://your-address.example OPERATOR_PIN=1234 streamlit run app.py
+    PUBLIC_URL=https://your-address.example OPERATOR_PIN=1234 python server.py
 
-**Set PUBLIC_URL.** The QR code points to `PUBLIC_URL/?view=submit`. If it is not set, the QR code points to localhost and will
-not work on phones (the Screen tab in the admin page warns you).
+- **server.py** is the front door. It serves the phone page and its tiny API (fast, built for thousands of phones at once)
+  and passes everything else through to Streamlit.
+- **app.py** is the Streamlit app: the projected screen and the admin console. It is started by server.py on an internal port.
+- **core.py** holds the database setup and text paging that both programs share.
 
-Pages (chosen with `?view=`):
-
-- `/?view=submit`    phones. Tabs: "Share a testimony" and "Cheer" (reactions). The QR code opens this.
-- `/?view=screen`    the projected screen: testimony and name, header, logo, QR code, ranking meter, floating reactions. Press F11.
+## Pages
+- `/?view=submit` (or `/share`)  phones: Share a testimony + Cheer. The QR code opens this. Light, no Streamlit session per phone.
+- `/?view=screen`    the projected screen (press F11).
 - `/?view=operator`  the admin console (Queue, Screen, Categories, Data).
+- `/?view=classic`   the old Streamlit phone page, kept as a fallback.
 
-Any page also accepts `&theme=dark` or `&theme=light`. The Auto / Light / Dark switch is in the top-right corner of the phone and admin pages.
+## Railway
+- Start command (Procfile): `python server.py`. Railway sets PORT for you.
+- Variables: `PUBLIC_URL` (https address), `OPERATOR_PIN`, `TESTIMONY_DB=/data/testimonies.db`, `BACKUP_DIR=/data/backups`.
+  Optional: `LOADTEST_KEY` so loadtest.py can flag its messages as simulated.
+- Keep ONE instance and a volume on `/data`.
+- You no longer need the --server.enableCORS / enableXsrfProtection flags: server.py sets what Streamlit needs.
 
-Queue tab: pause, next, show how-to guide, approve waiting, **Simulate 100 messages** (varied sample testimonies, flagged as
-simulated) and **Remove simulated (N)** (clears only those, no password needed), speed settings, reactions on/off, and the line itself.
+## How it copes with thousands of phones
+- Submissions: each phone sends one small request. The server gathers requests that arrive together and saves them in one
+  database transaction (up to 500 at a time), keeping arrival order. A retried request is never saved twice.
+- Reactions: phones send a small batch about once a second. The server adds them up in memory and writes one row per kind
+  every half second. The screen draws at most 10 new emojis per half second however many phones tap.
+- Limits that protect the system: one submission per phone every 20 s, one reaction request per phone every 0.7 s,
+  at most 8 taps per request, a size limit on every request. Limits are per phone (not per Wi-Fi address), because a
+  whole congregation shares one address.
+- If the server is busy, the phone page retries by itself after a random pause, so phones do not all retry together.
+- The Reactions switch in the admin page still turns reactions off for everyone within seconds.
 
-Screen tab: header text, screen look (dark/light), logo, QR, ranking meter, thank-you slide, how-to guide options.
-Categories tab: add, rename, recolour, hide, reorder and delete categories.
-Data tab: CSV download and password-protected delete (a backup copy is saved first in `backups/`).
+## Testing it
+    pip install aiohttp
+    python loadtest.py https://your-app.up.railway.app 4000 --key YOUR_LOADTEST_KEY
 
-Notes
-- Streamlit removes inline SVG pictures, so the QR code and the backdrop art are sent as embedded images. The QR library
-  (segno) is bundled in the `vendor` folder, so it works even if requirements are not installed. Commit the `vendor` folder.
-- Everything is stored in `testimonies.db` (SQLite). On Railway, put it on a volume (TESTIMONY_DB=/data/testimonies.db).
-- Run ONE copy of the app and open ONE screen page at a time.
+Then open the admin page: "Remove simulated" clears the test messages.
+
+## Other notes
+- Streamlit removes inline SVG pictures, so the QR code and backdrops are sent as embedded images. The QR library (segno)
+  is bundled in `vendor`; commit that folder.
+- Everything is stored in `testimonies.db` (SQLite) on the volume. Deleting asks for the delete password and saves a backup first.
