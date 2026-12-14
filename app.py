@@ -28,9 +28,12 @@ import random
 import re
 import secrets
 import sqlite3
+import sys
 import time
 from contextlib import contextmanager
 from functools import lru_cache
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 
 import streamlit as st
 
@@ -96,7 +99,7 @@ DEFAULTS = {"gap": "2", "pace": "2.8", "auto": "1", "running": "1",
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS t(
   id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, text TEXT, cat TEXT, status TEXT,
-  sort_key REAL, words INTEGER, pages TEXT, scene TEXT, created REAL);
+  sort_key REAL, words INTEGER, pages TEXT, scene TEXT, created REAL, test INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS assets(k TEXT PRIMARY KEY, mime TEXT, data BLOB);
 CREATE TABLE IF NOT EXISTS reactions(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, ts REAL);
@@ -117,6 +120,8 @@ def init_db():
     c = sqlite3.connect(DB_PATH, timeout=15)
     c.execute("PRAGMA journal_mode=WAL")
     c.executescript(SCHEMA)
+    if "test" not in [r[1] for r in c.execute("PRAGMA table_info(t)")]:      # databases made before the simulator existed
+        c.execute("ALTER TABLE t ADD COLUMN test INTEGER DEFAULT 0")
     if not c.execute("SELECT 1 FROM settings WHERE k='cats_seeded'").fetchone():   # first start (or first start after this update)
         for i, (k, label, color) in enumerate(DEFAULT_CATS):
             c.execute("INSERT OR IGNORE INTO categories VALUES(?,?,?,?,1)", (k, label, color, i))
@@ -320,7 +325,7 @@ def fmt_secs(s):
 
 
 def font_k(w):
-    return 6.0 if w <= 12 else 5.0 if w <= 22 else 4.3 if w <= 30 else 3.8 if w <= 40 else 3.4
+    return 5.6 if w <= 12 else 4.6 if w <= 22 else 3.9 if w <= 30 else 3.45 if w <= 40 else 3.1
 
 
 # --------------------------------------------------------------------------- #
@@ -436,20 +441,56 @@ SAMPLES = [
                      "I called him that same week. We were both nervous. We talked about nothing for ten minutes and then he cried and so did I. "
                      "Thank you, God, for giving me my brother back."),
 ]
+SAMPLES += [
+    ("healing", "My knee had troubled me for two years and I could not kneel to pray. This week I knelt for the whole service and stood up without pain."),
+    ("provision", "The landlord gave us until Friday. On Thursday morning an old friend we had not heard from in years sent exactly what we needed. God is never late."),
+    ("salvation", "I grew up in this church but never made it my own. Last Sunday I stood up and gave my life to Jesus, and my mother cried with joy."),
+    ("thanks", "I want to thank God for my children. Two of them are away at school and every term the fees have been paid in ways I cannot explain."),
+    ("protection", "We were travelling at night when a tyre burst on the highway. The car spun and stopped inches from the barrier. Nobody was hurt. Glory to God."),
+    ("promotion", "I applied for the position without hope because I had no connections. They called me yesterday and the job is mine. God opened that door."),
+    ("breakthrough", "For eleven years I could not speak in front of people. Last month I led the youth meeting and the room was silent, listening. Thank you, Jesus."),
+    ("healing", "The doctors found a shadow on my scan. We fasted and prayed as a family and the second scan came back completely clear."),
+    ("thanks", "Thank you, Lord, for this church. When my husband died, you carried me through every week with meals, visits and prayers."),
+    ("provision", "Our small shop was close to closing. A new customer came in, ordered in bulk, and told me he found us because God told him to. We are open and growing."),
+    ("protection", "Robbers came to our compound while we slept. The dogs never barked and the gate held. In the morning we found their tools left behind. God protected us."),
+    ("promotion", "After years of being overlooked, I was named head of department this month. I did not push for it. I only prayed and kept working faithfully."),
+    ("breakthrough", "I finally paid off the last of my debts this week. Four years ago I owed more than I earned in a year. God taught me how to walk out of it. "
+                     "I want to encourage anyone who feels trapped: begin with one small step, keep praying, and do not hide it from your family. "
+                     "My wife and I made a plan, we stopped spending on things we did not need, and we gave our tithe even when it was hard. "
+                     "Some months we had nothing left and still the lights stayed on and the children ate. Then a contract came that doubled my income. "
+                     "Today the envelope that says paid in full is on our fridge, and every time I see it I say thank you."),
+]
 NAMES = ["Grace W.", "Brian O.", "Mary A.", "Kevin M.", "Faith N.", "Joseph K.", "Esther A.", "Peter O.",
          "Lydia N.", "Samuel T.", "Ruth A.", "David O.", "Naomi K.", "Anonymous", "Hannah W.", "Caleb O."]
 
 
 def cmd_load_test(n=100):
+    """Adds n varied sample testimonies at once, flagged as simulated so they can be removed in one tap."""
+    pool = []
     with conn(True) as c:
         s = get_settings(c)
+        cats = list(get_cats()) or ["healing"]
         for _ in range(n):
-            cat, text = random.choice(SAMPLES)
+            if not pool:
+                pool = random.sample(SAMPLES, len(SAMPLES))          # use every sample before repeating one
+            cat, text = pool.pop()
+            cat = cat if cat in cats else random.choice(cats)
             cur = c.execute(
-                "INSERT INTO t(name,text,cat,status,sort_key,words,pages,created) VALUES(?,?,?,?,0,?,?,?)",
+                "INSERT INTO t(name,text,cat,status,sort_key,words,pages,created,test) VALUES(?,?,?,?,0,?,?,?,1)",
                 (random.choice(NAMES), text, cat, "queued" if s["auto"] else "pending",
                  words(text), json.dumps(paginate(text)), time.time()))
             c.execute("UPDATE t SET sort_key=id WHERE id=?", (cur.lastrowid,))
+
+
+def cmd_clear_test():
+    with conn(True) as c:
+        e = load_engine(c)
+        if e["live_id"]:
+            r = c.execute("SELECT test FROM t WHERE id=?", (e["live_id"],)).fetchone()
+            if r and r["test"]:
+                e.update(phase="idle", live_id=None, page_idx=0)
+                save_engine(c, e)
+        c.execute("DELETE FROM t WHERE test=1")
 
 
 # --------------------------------------------------------------------------- #
@@ -561,8 +602,10 @@ def stats():
         if e["phase"] == "show" and e["live_id"]:
             live = get_t(c, e["live_id"])
             eta += max(0, read_secs(json.loads(live["pages"]), s["pace"]) - elapsed_in(e, live, s, time.time()))
+    with conn() as c:
+        simulated = c.execute("SELECT COUNT(*) FROM t WHERE test=1").fetchone()[0]
     return {"received": sum(counts.values()), "queued": counts.get("queued", 0), "pending": counts.get("pending", 0),
-            "shown": counts.get("done", 0), "eta": eta}
+            "shown": counts.get("done", 0), "eta": eta, "test": simulated}
 
 
 # --------------------------------------------------------------------------- #
@@ -721,8 +764,26 @@ def export_csv():
 # --------------------------------------------------------------------------- #
 # Backdrops: eleven scenes drawn with SVG and CSS (no image files needed)
 # --------------------------------------------------------------------------- #
+SVG_CSS = """.tw{animation:tw 4s ease-in-out infinite}@keyframes tw{0%,100%{opacity:.25}50%{opacity:1}}
+.rise{animation:sunrise 40s ease-out forwards}@keyframes sunrise{from{transform:translateY(90px)}to{transform:none}}
+.wv1{animation:wv 22s linear infinite}.wv2{animation:wv 14s linear infinite}.wv3{animation:wv 9s linear infinite}
+@keyframes wv{to{transform:translateX(-1600px)}}
+.shim{transform-box:fill-box;transform-origin:center;animation:shim 3s ease-in-out infinite}
+@keyframes shim{0%,100%{transform:scaleX(.8);opacity:.5}50%{transform:scaleX(1.1);opacity:.9}}
+.drift{animation:drift 60s ease-in-out infinite alternate}@keyframes drift{from{transform:translateX(-260px)}to{transform:translateX(260px)}}
+.sway{transform-box:fill-box;transform-origin:50% 100%;animation:sway 5s ease-in-out infinite alternate}
+.sway.b{animation-duration:7s;animation-delay:-2s}@keyframes sway{from{transform:skewX(-3deg)}to{transform:skewX(3deg)}}"""
+
+
+def svg_img(svg, cls="", alt=""):
+    """Streamlit's HTML cleaner removes inline <svg>, but keeps images, so pictures are sent as embedded images."""
+    uri = "data:image/svg+xml;base64," + base64.b64encode(svg.encode("utf-8")).decode()
+    return f'<img class="{cls}" src="{uri}" alt="{alt}">'
+
+
 def _svg(inner):
-    return f'<svg viewBox="0 0 1600 900" preserveAspectRatio="xMidYMid slice">{inner}</svg>'
+    return svg_img('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" preserveAspectRatio="xMidYMid slice">'
+                   f'<style>{SVG_CSS}</style>{inner}</svg>', "svgi")
 
 
 def _stars(r, n, maxy):
@@ -900,17 +961,33 @@ def motes_markup():
         f'animation-duration:{r.random() * 18 + 14:.1f}s;animation-delay:-{r.random() * 30:.1f}s"></i>' for _ in range(34))
 
 
+QR_ERROR = ""
+
+
 @lru_cache(maxsize=4)
 def qr_svg(url):
+    """The QR code as an embedded image, or '' if it cannot be drawn (the reason is kept in QR_ERROR)."""
+    global QR_ERROR
     try:
         import segno
-        svg = segno.make(url, error="m").svg_inline(scale=1, border=1, dark="#171528", light="#ffffff")
-        m = re.match(r'<svg width="(\d+)" height="(\d+)"', svg)
-        if m:   # let the browser scale the code to fill its white card
-            svg = svg.replace(m.group(0), f'<svg viewBox="0 0 {m.group(1)} {m.group(2)}" shape-rendering="crispEdges"', 1)
-        return svg
-    except Exception:
+        svg = segno.make(url, error="m").svg_inline(scale=1, border=1, dark="#181A2B", light="#FFFFFF")
+        m = re.match(r"<svg\b([^>]*)>", svg)
+        w = re.search(r'\bwidth="(\d+)"', m.group(1))
+        h = re.search(r'\bheight="(\d+)"', m.group(1))
+        svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w.group(1)} {h.group(1)}" '
+               f'shape-rendering="crispEdges">' + svg[m.end():])
+        return svg_img(svg, "qrimg", "QR code: scan to share a testimony")
+    except Exception as ex:                      # never leave the page blank: callers show the web address instead
+        QR_ERROR = f"{type(ex).__name__}: {ex}"
         return ""
+
+
+def qr_or_link(url, cls=""):
+    qr = qr_svg(url)
+    if qr:
+        return qr
+    shown = re.sub(r"^https?://", "", url)
+    return f'<span class="qrtext {cls}">{_html.escape(shown)}</span>'
 
 
 def bg_html(scene, prev, light=False):
@@ -928,9 +1005,10 @@ def meter_html(counts):
     ranked = sorted((k for k, n in counts.items() if n > 0), key=lambda k: (-counts[k], order.get(k, 99)))[:5]
     top = counts[ranked[0]]
     cells = "".join(
-        f'<div class="mc"><span class="ml">{_html.escape(cat_info(k, allc)[0])}</span><b>{counts[k]}</b>'
-        f'<i style="--w:{counts[k] / top * 100:.0f}%;--c:{cat_info(k, allc)[1]}"></i></div>' for k in ranked)
-    return f'<div class="meter"><span class="mt">{total} shared tonight</span>{cells}</div>'
+        f'<div class="mc"><span class="mr" style="--c:{cat_info(k, allc)[1]}">{i + 1}</span>'
+        f'<span class="ml">{_html.escape(cat_info(k, allc)[0])}</span><b>{counts[k]}</b>'
+        f'<i style="--w:{counts[k] / top * 100:.0f}%;--c:{cat_info(k, allc)[1]}"></i></div>' for i, k in enumerate(ranked))
+    return f'<div class="meter"><span class="mt">{total} shared tonight</span><div class="mrow">{cells}</div></div>'
 
 
 def guide_html(qr, media_url=""):
@@ -958,7 +1036,7 @@ def guide_html(qr, media_url=""):
 
 def stage_html(sn):
     ph, inner = sn["phase"], ""
-    qr = qr_svg(f"{PUBLIC_URL}/?view=submit")
+    qr = qr_or_link(f"{PUBLIC_URL}/?view=submit")
     if ph == "show" and sn["live"]:
         live, pages, i = sn["live"], sn["pages"], sn["page_idx"]
         n, page = len(pages), sn["pages"][sn["page_idx"]]
@@ -1016,13 +1094,15 @@ def fx_html(sn):
 # --------------------------------------------------------------------------- #
 # Styles
 # --------------------------------------------------------------------------- #
-FONTS = "@import url('https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Manrope:wght@400;500;600;700;800&display=swap');"
+FONTS = "@import url('https://fonts.googleapis.com/css2?family=Fredoka:wght@400;500;600;700&family=Nunito+Sans:wght@400;600;700;800&display=swap');"
 
 CSS_CHROME = FONTS + """
 header[data-testid="stHeader"],[data-testid="stToolbar"],[data-testid="stDecoration"],[data-testid="stStatusWidget"],
 [data-testid="stSidebar"],[data-testid="stSidebarCollapsedControl"],[data-testid="collapsedControl"],footer,#MainMenu{display:none!important}
-.stApp{background:#07060f;font-family:'Manrope',system-ui,sans-serif}
 [data-stale="true"]{opacity:1!important}
+:root{--head:'Fredoka','Trebuchet MS','DejaVu Sans',system-ui,sans-serif;--body:'Nunito Sans','Segoe UI',system-ui,-apple-system,sans-serif;
+ --ink:#181A2B;--cream:#F5EFE3;--card:#FFFDF8;--navy2:#262A45;--yellow:#FFC93C;--orange:#FF7A1A;--mint:#7ADFB0;--peri:#9DB4FF;--blue:#2F4BDB;--lilac:#B7B3C9}
+.stApp{background:#181A2B;font-family:var(--body)}
 """
 
 CSS_SCREEN = """
@@ -1030,11 +1110,10 @@ html,body,.stApp,[data-testid="stAppViewContainer"],[data-testid="stMain"],secti
 .block-container,[data-testid="stMainBlockContainer"]{padding:0!important;max-width:100%!important}
 [data-testid="stVerticalBlock"]{gap:0!important}
 [data-testid="stElementContainer"]{height:0!important;min-height:0!important;margin:0!important}
-:root{--gold:#f2b84b;--display:'Instrument Serif',Georgia,serif}
 .bgL{position:fixed;inset:0;overflow:hidden;z-index:1000}
 .bgL.fade{animation:fadein 1.4s both}
 .scene{position:absolute;inset:-4%;animation:kb 50s ease-in-out infinite alternate}
-.scene svg{position:absolute;inset:0;width:100%;height:100%}
+.scene img.svgi{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block}
 @keyframes kb{from{transform:scale(1)}to{transform:scale(1.1) translate(-1%,-1%)}}
 @keyframes fadein{from{opacity:0}to{opacity:1}}
 .tw{animation:tw 4s ease-in-out infinite}@keyframes tw{0%,100%{opacity:.25}50%{opacity:1}}
@@ -1059,147 +1138,211 @@ html,body,.stApp,[data-testid="stAppViewContainer"],[data-testid="stMain"],secti
 @keyframes floatup{0%{transform:translateY(0);opacity:0}10%{opacity:.8}100%{transform:translateY(-112vh);opacity:0}}
 .scrim{position:fixed;inset:0;pointer-events:none;z-index:1002;
  background:radial-gradient(ellipse 75% 70% at 50% 50%,rgba(5,4,14,.66) 0%,rgba(5,4,14,.42) 55%,rgba(5,4,14,.62) 100%),linear-gradient(180deg,rgba(5,4,14,.35),transparent 20%,transparent 80%,rgba(5,4,14,.5))}
-.stage{position:fixed;inset:0;z-index:1003;container-type:size;--u:min(1cqw,1.778cqh);color:#f6f1ff;font-family:'Manrope',sans-serif}
+
+.stage{position:fixed;inset:0;z-index:1003;container-type:size;--u:min(1cqw,1.778cqh);color:var(--card);font-family:var(--body)}
 .layer{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;
- padding:calc(var(--u)*11) calc(var(--u)*10) calc(var(--u)*13);text-shadow:0 2px 28px rgba(0,0,0,.65)}
+ padding:calc(var(--u)*10) calc(var(--u)*10) calc(var(--u)*15);text-shadow:0 2px 24px rgba(0,0,0,.55)}
 .pgwrap,.gapwrap{display:flex;flex-direction:column;align-items:center}
 .pgwrap.pa{animation:riseA 1.1s cubic-bezier(.2,.7,.2,1) both}.pgwrap.pb{animation:riseB 1.1s cubic-bezier(.2,.7,.2,1) both}
 @keyframes riseA{from{opacity:0;transform:translateY(calc(var(--u)*1.4));filter:blur(8px)}to{opacity:1;transform:none;filter:none}}
 @keyframes riseB{from{opacity:0;transform:translateY(calc(var(--u)*1.4));filter:blur(8px)}to{opacity:1;transform:none;filter:none}}
-.s-text{font-family:var(--display);line-height:1.2;margin:0;max-width:calc(var(--u)*82);text-wrap:balance}
-.s-name{margin-top:calc(var(--u)*3);font-size:calc(var(--u)*2.2);font-weight:700;color:var(--gold);letter-spacing:.02em}
-.hdr{position:absolute;top:0;left:0;right:0;display:flex;align-items:center;justify-content:center;gap:calc(var(--u)*1.8);padding:calc(var(--u)*2.4) calc(var(--u)*4);text-shadow:0 2px 24px rgba(0,0,0,.7);z-index:2}
-.hdr img{height:calc(var(--u)*6.4);max-width:calc(var(--u)*18);object-fit:contain;display:block}
-.hdr h1{font-family:var(--display)!important;font-weight:400!important;font-size:calc(var(--u)*5.2)!important;line-height:1!important;margin:0!important;padding:0!important;color:#fff;letter-spacing:.01em!important}
-.qrc{position:absolute;right:calc(var(--u)*2.4);bottom:calc(var(--u)*2.4);width:calc(var(--u)*12.5);background:#fff;border-radius:calc(var(--u)*1.2);padding:calc(var(--u)*.9) calc(var(--u)*.9) calc(var(--u)*.7);text-align:center;box-shadow:0 0 calc(var(--u)*5) rgba(0,0,0,.45);text-shadow:none;z-index:2}
-.qrc svg{width:100%;height:auto;display:block}
-.qrc small{display:block;margin-top:calc(var(--u)*.5);font-weight:800;font-size:calc(var(--u)*1.1);color:#171528}
-.stage.light{color:#1a1530}
-.scrim.light{background:radial-gradient(ellipse 75% 70% at 50% 50%,rgba(255,255,255,.74) 0%,rgba(255,255,255,.54) 55%,rgba(255,255,255,.68) 100%),linear-gradient(180deg,rgba(255,255,255,.35),transparent 20%,transparent 80%,rgba(255,255,255,.5))}
-.stage.light .layer,.stage.light .hdr{text-shadow:0 1px 16px rgba(255,255,255,.8)}
-.stage.light .s-name{color:#8a5a00}
-.stage.light .hdr h1,.stage.light .gapH,.stage.light .idleH{color:#1a1530!important}
-.stage.light .idleP{color:#3b3560}
-.stage.light .dots i{background:rgba(26,21,48,.2)}
-.meter{position:absolute;left:50%;bottom:calc(var(--u)*2.4);transform:translateX(-50%);display:flex;align-items:center;gap:calc(var(--u)*2.4);padding:calc(var(--u)*1.1) calc(var(--u)*3);border-radius:99px;background:rgba(10,8,24,.58);backdrop-filter:blur(8px);text-shadow:none;z-index:2;white-space:nowrap;animation:fadein .8s both}
-.meter .mt{font-weight:700;font-size:calc(var(--u)*1.25);color:#cfc9ee;margin-right:calc(var(--u)*.4)}
-.mc{display:grid;grid-template-columns:1fr auto;column-gap:calc(var(--u)*.8);align-items:baseline;min-width:calc(var(--u)*8.4)}
-.mc .ml{font-size:calc(var(--u)*1.2);font-weight:700;color:#e9e4ff}
-.mc b{font-size:calc(var(--u)*1.45);font-weight:800;color:#fff}
-.mc i{grid-column:1/3;display:block;height:calc(var(--u)*.55);border-radius:9px;background:var(--c);width:var(--w);min-width:calc(var(--u)*.55);margin-top:calc(var(--u)*.4);transform-origin:left;animation:grow 1.1s ease-out both}
+.s-text{font-family:var(--head);font-weight:500;line-height:1.22;margin:0;max-width:calc(var(--u)*82);text-wrap:balance;color:var(--card)}
+.s-name{margin-top:calc(var(--u)*2.6);font-family:var(--head);font-weight:600;font-size:calc(var(--u)*2.8);color:var(--yellow)}
+.hdr{position:absolute;top:0;left:0;right:0;display:flex;align-items:center;justify-content:center;gap:calc(var(--u)*1.8);padding:calc(var(--u)*2.4) calc(var(--u)*4);text-shadow:0 2px 24px rgba(0,0,0,.6);z-index:2}
+.hdr img{height:calc(var(--u)*6.2);max-width:calc(var(--u)*18);object-fit:contain;display:block}
+.hdr h1{font-family:var(--head)!important;font-weight:600!important;font-size:calc(var(--u)*4.6)!important;line-height:1!important;margin:0!important;padding:0!important;color:var(--card)!important;letter-spacing:.01em!important}
+.meter{position:absolute;left:calc(var(--u)*3);bottom:calc(var(--u)*2.4);display:flex;flex-direction:column;gap:calc(var(--u)*1);padding:calc(var(--u)*1.2) calc(var(--u)*2);border-radius:calc(var(--u)*2);background:rgba(38,42,69,.95);border:calc(var(--u)*.2) solid rgba(255,253,248,.5);text-shadow:none;z-index:2;animation:fadein .8s both}
+.meter .mt{font-family:var(--head);font-weight:600;font-size:calc(var(--u)*1.5);color:var(--yellow)}
+.mrow{display:flex;gap:calc(var(--u)*2)}
+.mc{display:grid;grid-template-columns:auto 1fr auto;align-items:center;column-gap:calc(var(--u)*.7);min-width:calc(var(--u)*9)}
+.mr{display:grid;place-items:center;width:calc(var(--u)*2.3);height:calc(var(--u)*2.3);border-radius:50%;background:var(--c);border:calc(var(--u)*.18) solid var(--ink);color:var(--ink);font-family:var(--head);font-weight:700;font-size:calc(var(--u)*1.2)}
+.mc .ml{font-weight:800;font-size:calc(var(--u)*1.2);color:var(--card);white-space:nowrap}
+.mc b{font-family:var(--head);font-weight:600;font-size:calc(var(--u)*1.5);color:var(--yellow)}
+.mc i{grid-column:1/4;display:block;height:calc(var(--u)*.55);border-radius:9px;background:var(--c);width:var(--w);min-width:calc(var(--u)*.55);margin-top:calc(var(--u)*.4);transform-origin:left;animation:grow 1.1s ease-out both}
 @keyframes grow{from{transform:scaleX(0)}to{transform:scaleX(1)}}
-.stage.light .meter{background:rgba(255,255,255,.78)}
-.stage.light .meter .mt{color:#4a4570}.stage.light .mc .ml{color:#2b2650}.stage.light .mc b{color:#1a1530}
-.fxl{position:fixed;inset:0;z-index:1004;container-type:size;--u:min(1cqw,1.778cqh);pointer-events:none;overflow:hidden}
-.fl{position:absolute;bottom:calc(var(--u)*19);line-height:1;animation:flup 4.2s ease-out both}
-@keyframes flup{0%{transform:translate(0,0) scale(.6);opacity:0}8%{opacity:1}100%{transform:translate(var(--dx),calc(var(--u)*-42)) scale(1.35);opacity:0}}
-.guide{position:absolute;inset:0;z-index:5;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:calc(var(--u)*3.6);background:rgba(6,5,16,.9);backdrop-filter:blur(6px);animation:fadein .5s both;text-shadow:none}
-.gt{font-family:var(--display);font-weight:400;font-size:calc(var(--u)*5.4);margin:0;line-height:1;color:#fff}
-.gbody{display:flex;align-items:center;gap:calc(var(--u)*9)}
+.qrc{position:absolute;right:calc(var(--u)*2.4);bottom:calc(var(--u)*2.4);width:calc(var(--u)*12.5);background:var(--card);border:calc(var(--u)*.2) solid var(--ink);border-radius:calc(var(--u)*1.8);padding:calc(var(--u)*1) calc(var(--u)*1) calc(var(--u)*.8);text-align:center;text-shadow:none;z-index:2}
+.qrc img{display:block;width:100%;height:auto}
+.qrc small{display:block;margin-top:calc(var(--u)*.6);font-family:var(--head);font-weight:600;font-size:calc(var(--u)*1.3);color:var(--ink)}
+.qrtext{display:block;font-weight:800;font-size:calc(var(--u)*1.1);color:var(--ink);word-break:break-all;padding:calc(var(--u)*1)}
+.gapwrap{animation:gapin .3s ease-out both}@keyframes gapin{from{opacity:0;transform:scale(.96)}to{opacity:1;transform:none}}
+.gapH{font-family:var(--head);font-weight:600;font-size:calc(var(--u)*6.5);margin:0;color:var(--card)}
+.dots{display:flex;gap:calc(var(--u)*1.6);margin-top:calc(var(--u)*3)}
+.dots i{width:calc(var(--u)*2.6);height:calc(var(--u)*2.6);border-radius:50%;border:calc(var(--u)*.22) solid var(--ink);opacity:.25;transform:scale(.6);animation:dotpop .25s forwards}
+.dots i:nth-child(1){background:var(--yellow)}.dots i:nth-child(2){background:var(--orange)}.dots i:nth-child(3){background:var(--mint)}.dots i:nth-child(4){background:var(--peri)}
+@keyframes dotpop{to{opacity:1;transform:none}}
+.idleH{font-family:var(--head);font-weight:600;font-size:calc(var(--u)*7.4);line-height:1.02;margin:0;color:var(--card)}
+.idleP{font-size:calc(var(--u)*2.4);font-weight:600;color:var(--lilac);margin:calc(var(--u)*1.6) 0 0}
+.idleQ{margin-top:calc(var(--u)*3.2);background:var(--card);border:calc(var(--u)*.25) solid var(--ink);border-radius:calc(var(--u)*2.2);padding:calc(var(--u)*1.4);text-shadow:none}
+.idleQ img{width:calc(var(--u)*15);height:calc(var(--u)*15);display:block}
+.idleQ .qrtext{font-size:calc(var(--u)*2);max-width:calc(var(--u)*40)}
+/* ----- light look of the projected screen ----- */
+.scrim.light{background:radial-gradient(ellipse 75% 70% at 50% 50%,rgba(245,239,227,.8) 0%,rgba(245,239,227,.6) 55%,rgba(245,239,227,.74) 100%),linear-gradient(180deg,rgba(245,239,227,.4),transparent 20%,transparent 80%,rgba(245,239,227,.55))}
+.stage.light{color:var(--ink)}
+.stage.light .layer,.stage.light .hdr{text-shadow:0 1px 16px rgba(245,239,227,.9)}
+.stage.light .s-text,.stage.light .gapH,.stage.light .idleH,.stage.light .hdr h1{color:var(--ink)!important}
+.stage.light .s-name{color:var(--blue)}
+.stage.light .idleP{color:#555468}
+.stage.light .meter{background:var(--card);border-color:var(--ink)}
+.stage.light .meter .mt,.stage.light .mc b{color:var(--blue)}.stage.light .mc .ml{color:var(--ink)}
+/* ----- how-to guide ----- */
+.guide{position:absolute;inset:0;z-index:5;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:calc(var(--u)*2.6);background:#181A2B;animation:fadein .5s both;text-shadow:none}
+.gt{font-family:var(--head);font-weight:600;font-size:calc(var(--u)*4.4);margin:0;line-height:1;color:var(--card)}
+.gbody{display:flex;align-items:center;gap:calc(var(--u)*6)}
 .gmedia{max-width:calc(var(--u)*72);max-height:calc(var(--u)*38);border-radius:calc(var(--u)*2)}
-.gph{position:relative;width:calc(var(--u)*19);height:calc(var(--u)*34);border-radius:calc(var(--u)*3);background:#0a0818;box-shadow:0 0 0 calc(var(--u)*.5) #2b2750,0 calc(var(--u)*2) calc(var(--u)*6) rgba(0,0,0,.6);overflow:hidden}
+.gph{position:relative;width:calc(var(--u)*17);height:calc(var(--u)*31);border-radius:calc(var(--u)*3);background:#0f1020;box-shadow:0 0 0 calc(var(--u)*.4) var(--lilac);overflow:hidden}
 .gph .gs{position:absolute;inset:calc(var(--u)*.8);border-radius:calc(var(--u)*2.4);overflow:hidden;opacity:0;animation:gsfade 20s infinite}
 .gph .gs2{animation-delay:5s}.gph .gs3{animation-delay:10s}.gph .gs4{animation-delay:15s}
 @keyframes gsfade{0%{opacity:0}3%{opacity:1}22%{opacity:1}25%{opacity:0}100%{opacity:0}}
-.gs1{background:linear-gradient(160deg,#2a2342,#15122a)}
+.gs1{background:linear-gradient(160deg,#2a2e52,#181a2b)}
 .gfr{position:absolute;left:50%;top:46%;width:calc(var(--u)*13);height:calc(var(--u)*13);transform:translate(-50%,-50%)}
 .gq{position:absolute;inset:calc(var(--u)*1.2);background:#fff;padding:calc(var(--u)*.5);border-radius:calc(var(--u)*.7)}
-.gq svg{width:100%;height:100%;display:block}
-.gbr{position:absolute;width:calc(var(--u)*2.6);height:calc(var(--u)*2.6);border:calc(var(--u)*.35) solid #f2b84b}
+.gq img{width:100%;height:100%;display:block}
+.gbr{position:absolute;width:calc(var(--u)*2.6);height:calc(var(--u)*2.6);border:calc(var(--u)*.35) solid var(--yellow)}
 .gbr.a{left:0;top:0;border-right:0;border-bottom:0}.gbr.b{right:0;top:0;border-left:0;border-bottom:0}
 .gbr.c{left:0;bottom:0;border-right:0;border-top:0}.gbr.d{right:0;bottom:0;border-left:0;border-top:0}
-.gscan{position:absolute;left:0;right:0;height:calc(var(--u)*.35);background:#f2b84b;box-shadow:0 0 calc(var(--u)*1.5) #f2b84b;animation:gscan 1.8s ease-in-out infinite alternate}
+.gscan{position:absolute;left:0;right:0;height:calc(var(--u)*.35);background:var(--yellow);box-shadow:0 0 calc(var(--u)*1.5) var(--yellow);animation:gscan 1.8s ease-in-out infinite alternate}
 @keyframes gscan{from{top:6%}to{top:92%}}
-.gs2{background:linear-gradient(160deg,#241e44,#120f26)}
-.glink{position:absolute;left:8%;right:8%;top:20%;background:#fff;border-radius:calc(var(--u)*1.6);padding:calc(var(--u)*1.4);color:#171528;font-size:calc(var(--u)*1.2)}
-.glink small{display:block;color:#6a6585;font-weight:700}.glink b{display:block;font-size:calc(var(--u)*1.5);word-break:break-all}
-.gtap{position:absolute;right:20%;top:30%;width:calc(var(--u)*3.2);height:calc(var(--u)*3.2);border-radius:50%;background:rgba(242,184,75,.75);animation:gtap 1.3s ease-out infinite}
+.gs2{background:linear-gradient(160deg,#2a2e52,#181a2b)}
+.glink{position:absolute;left:8%;right:8%;top:20%;background:var(--card);border:calc(var(--u)*.2) solid var(--ink);border-radius:calc(var(--u)*1.6);padding:calc(var(--u)*1.4);color:var(--ink);font-size:calc(var(--u)*1.2)}
+.glink small{display:block;color:#555468;font-weight:800}.glink b{display:block;font-family:var(--head);font-weight:600;font-size:calc(var(--u)*.95);word-break:break-all;line-height:1.2}
+.gtap{position:absolute;right:20%;top:30%;width:calc(var(--u)*3.2);height:calc(var(--u)*3.2);border-radius:50%;background:rgba(255,201,60,.8);animation:gtap 1.3s ease-out infinite}
 @keyframes gtap{0%{transform:scale(.4);opacity:.95}100%{transform:scale(1.7);opacity:0}}
-.gform{position:absolute;inset:0;padding:calc(var(--u)*2.4) calc(var(--u)*1.7);display:flex;flex-direction:column;gap:calc(var(--u)*1.3);background:linear-gradient(180deg,#1f1944,#100d24)}
-.gform h4{font-family:var(--display);font-weight:400;font-size:calc(var(--u)*2.4);margin:0;line-height:1.05;color:#fff}
-.gta{background:#0f0c20;border-radius:calc(var(--u)*1.2);padding:calc(var(--u)*1.3);height:calc(var(--u)*13);display:flex;flex-direction:column;gap:calc(var(--u)*1)}
-.gta span{display:block;height:calc(var(--u)*.9);border-radius:9px;background:#8d86b8;width:var(--w)}
+.gform{position:absolute;inset:0;padding:calc(var(--u)*2.4) calc(var(--u)*1.7);display:flex;flex-direction:column;gap:calc(var(--u)*1.3);background:var(--cream)}
+.gform h4{font-family:var(--head);font-weight:600;font-size:calc(var(--u)*2.3);margin:0;line-height:1.05;color:var(--ink)}
+.gta{background:var(--card);border:calc(var(--u)*.2) solid var(--ink);border-radius:calc(var(--u)*1.2);padding:calc(var(--u)*1.3);height:calc(var(--u)*13);display:flex;flex-direction:column;gap:calc(var(--u)*1)}
+.gta span{display:block;height:calc(var(--u)*.9);border-radius:9px;background:#B7B3C9;width:var(--w)}
 .gs3 .gta span{width:0;animation:gtype 20s steps(14,end) infinite}
 .gs3 .gta span:nth-child(1){animation-delay:10.4s}.gs3 .gta span:nth-child(2){animation-delay:11.6s}.gs3 .gta span:nth-child(3){animation-delay:12.8s}
 @keyframes gtype{0%{width:0}6%{width:var(--w)}100%{width:var(--w)}}
-.gsend{margin-top:auto;text-align:center;font-weight:800;font-size:calc(var(--u)*1.5);padding:calc(var(--u)*1.3);border-radius:calc(var(--u)*1.4);background:linear-gradient(180deg,#ffd37a,#f2b84b);color:#2a1c00}
-.gs3 .gsend{opacity:.45}
+.gsend{margin-top:auto;text-align:center;font-family:var(--head);font-weight:600;font-size:calc(var(--u)*1.6);padding:calc(var(--u)*1.2);border-radius:calc(var(--u)*1.4);background:var(--yellow);border:calc(var(--u)*.2) solid var(--ink);color:var(--ink)}
+.gs3 .gsend{opacity:.5}
 .gs4 .gsend{animation:gpress 20s infinite 15s}
 @keyframes gpress{0%,10%{transform:none}12%{transform:scale(.92);filter:brightness(.85)}16%,100%{transform:none}}
-.gok{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:calc(var(--u)*1.2);background:rgba(16,13,36,.95);font-family:var(--display);font-size:calc(var(--u)*2.6);color:#fff;opacity:0;animation:gok 20s infinite 15s;text-align:center;padding:calc(var(--u)*2)}
-.gok i{font-style:normal;display:grid;place-items:center;width:calc(var(--u)*5.5);height:calc(var(--u)*5.5);border-radius:50%;background:#f2b84b;color:#2a1c00;font-family:'Manrope',sans-serif;font-weight:800;font-size:calc(var(--u)*3)}
+.gok{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:calc(var(--u)*1.2);background:var(--mint);font-family:var(--head);font-weight:600;font-size:calc(var(--u)*2.5);color:var(--ink);opacity:0;animation:gok 20s infinite 15s;text-align:center;padding:calc(var(--u)*2)}
+.gok i{font-style:normal;display:grid;place-items:center;width:calc(var(--u)*5.5);height:calc(var(--u)*5.5);border-radius:50%;background:var(--card);border:calc(var(--u)*.22) solid var(--ink);font-family:var(--body);font-weight:800;font-size:calc(var(--u)*3)}
 @keyframes gok{0%,15%{opacity:0;transform:scale(.9)}19%,100%{opacity:1;transform:none}}
-.gsteps{list-style:none;margin:0;padding:0;display:grid;gap:calc(var(--u)*2.4);width:calc(var(--u)*40)}
-.gsteps li{display:flex;gap:calc(var(--u)*2);align-items:center;opacity:.4;animation:glit 20s infinite}
+.gsteps{list-style:none;margin:0;padding:0;display:grid;gap:calc(var(--u)*1.2);width:calc(var(--u)*44)}
+.gsteps li{display:flex;gap:calc(var(--u)*1.8);align-items:center;padding:calc(var(--u)*1) calc(var(--u)*1.8);background:var(--navy2);border:calc(var(--u)*.2) solid rgba(255,253,248,.28);border-radius:calc(var(--u)*2);opacity:.55;animation:glit 20s infinite}
 .gsteps .gl2{animation-delay:5s}.gsteps .gl3{animation-delay:10s}.gsteps .gl4{animation-delay:15s}
-@keyframes glit{0%{opacity:.4}3%{opacity:1}22%{opacity:1}25%{opacity:.4}100%{opacity:.4}}
-.gsteps b{flex:none;width:calc(var(--u)*5);height:calc(var(--u)*5);border-radius:50%;display:grid;place-items:center;background:#f2b84b;color:#2a1c00;font-size:calc(var(--u)*2.4);font-weight:800}
-.gsteps h3{margin:0;font-family:var(--display);font-weight:400;font-size:calc(var(--u)*3.6);line-height:1;color:#fff}
-.gsteps p{margin:calc(var(--u)*.5) 0 0;font-size:calc(var(--u)*1.7);color:#cfc9ee}
-.stage.light .guide{background:rgba(255,255,255,.93)}
-.stage.light .gt,.stage.light .gsteps h3{color:#1a1530}.stage.light .gsteps p{color:#4a4570}
-.gapwrap{animation:gapin .3s ease-out both}@keyframes gapin{from{opacity:0;transform:scale(.96)}to{opacity:1;transform:none}}
-.gapH{font-family:var(--display);font-style:italic;font-size:calc(var(--u)*7);margin:0;font-weight:400}
-.dots{display:flex;gap:calc(var(--u)*1.2);margin-top:calc(var(--u)*3)}
-.dots i{width:calc(var(--u)*1.2);height:calc(var(--u)*1.2);border-radius:50%;background:rgba(255,255,255,.22);animation:doton .2s forwards}
-@keyframes doton{to{background:#f2b84b}}
-.idleH{font-family:var(--display);font-size:calc(var(--u)*8);line-height:1;margin:0;font-weight:400;color:#f6f1ff}
-.idleP{font-size:calc(var(--u)*2.3);color:#d6d0f3;margin:calc(var(--u)*1.6) 0 0}
-.idleQ{margin-top:calc(var(--u)*3.6);background:#fff;padding:calc(var(--u)*1.2);border-radius:calc(var(--u)*1.4);box-shadow:0 0 calc(var(--u)*8) rgba(242,184,75,.35)}
-.idleQ svg{width:calc(var(--u)*16);height:calc(var(--u)*16);display:block}
-@media (prefers-reduced-motion:reduce){.scene,.mote,.blob,.beam,.rw,.drift,.fog{animation:none!important}}
+@keyframes glit{0%{opacity:.55;transform:none;border-color:rgba(255,253,248,.28)}3%{opacity:1;transform:scale(1.03);border-color:var(--yellow)}22%{opacity:1;transform:scale(1.03);border-color:var(--yellow)}25%{opacity:.55;transform:none;border-color:rgba(255,253,248,.28)}100%{opacity:.55;transform:none;border-color:rgba(255,253,248,.28)}}
+.gsteps b{flex:none;width:calc(var(--u)*4);height:calc(var(--u)*4);border-radius:50%;display:grid;place-items:center;border:calc(var(--u)*.2) solid var(--ink);color:var(--ink);font-family:var(--head);font-size:calc(var(--u)*2.3);font-weight:700}
+.gsteps .gl1 b{background:var(--yellow)}.gsteps .gl2 b{background:var(--orange)}.gsteps .gl3 b{background:var(--mint)}.gsteps .gl4 b{background:var(--peri)}
+.gsteps h3{margin:0;font-family:var(--head);font-weight:600;font-size:calc(var(--u)*2.5);line-height:1.05;color:var(--card)}
+.gsteps p{margin:calc(var(--u)*.3) 0 0;font-size:calc(var(--u)*1.4);font-weight:600;color:var(--lilac);line-height:1.25}
+.stage.light .guide{background:#F5EFE3}
+.stage.light .gt,.stage.light .gsteps h3{color:var(--ink)}
+.stage.light .gsteps li{background:var(--card);border-color:rgba(24,26,43,.35)}
+.stage.light .gsteps p{color:#555468}
+/* ----- floating reactions ----- */
+.fxl{position:fixed;inset:0;z-index:1004;container-type:size;--u:min(1cqw,1.778cqh);pointer-events:none;overflow:hidden}
+.fl{position:absolute;bottom:calc(var(--u)*19);line-height:1;animation:flup 4.2s ease-out both}
+@keyframes flup{0%{transform:translate(0,0) scale(.6);opacity:0}8%{opacity:1}100%{transform:translate(var(--dx),calc(var(--u)*-42)) scale(1.35);opacity:0}}
+@media (prefers-reduced-motion:reduce){.scene,.mote,.blob,.beam,.rw,.fog{animation:none!important}}
 """
 
-THEME_DARK = ("--bg:#0b0a14;--ink:#f4efff;--muted:#b4aed6;--soft:rgba(255,255,255,.07);--soft2:rgba(255,255,255,.12);"
-              "--field:#0f0c20;--gold:#f2b84b;--chip:#262050;--glow1:rgba(139,92,246,.22);--glow2:rgba(242,184,75,.14);")
-THEME_LIGHT = ("--bg:#f6f3fc;--ink:#191633;--muted:#645f82;--soft:rgba(25,22,51,.06);--soft2:rgba(25,22,51,.1);"
-               "--field:#ffffff;--gold:#e0a21f;--chip:#e6e0f7;--glow1:rgba(139,92,246,.12);--glow2:rgba(242,184,75,.18);")
+# ----- phone and admin pages -----
+THEME_LIGHT = ("--bg:#F5EFE3;--card:#FFFDF8;--ink:#181A2B;--muted:#555468;--line:#181A2B;--soft:rgba(24,26,43,.07);"
+               "--soft2:rgba(24,26,43,.14);--field:#FFFDF8;")
+THEME_DARK = ("--bg:#181A2B;--card:#262A45;--ink:#FFFDF8;--muted:#B7B3C9;--line:rgba(255,253,248,.4);--soft:rgba(255,253,248,.08);"
+              "--soft2:rgba(255,253,248,.18);--field:#1D2038;")
 
 
 def theme_css(mode):
     if mode == "dark":
-        return ":root{" + THEME_DARK + "}"
+        return ":root{" + THEME_DARK + "color-scheme:dark}"
     if mode == "light":
-        return ":root{" + THEME_LIGHT + "}"
-    return ":root{" + THEME_DARK + "}@media (prefers-color-scheme: light){:root{" + THEME_LIGHT + "}}"
+        return ":root{" + THEME_LIGHT + "color-scheme:light}"
+    return ":root{" + THEME_LIGHT + "color-scheme:light}@media (prefers-color-scheme: dark){:root{" + THEME_DARK + "color-scheme:dark}}"
 
 
 def appearance():
-    return {"Auto": "auto", "Light": "light", "Dark": "dark"}.get(st.session_state.get("appearance", "Auto"), "auto")
+    ss = st.session_state
+    if "appearance" not in ss:
+        ss["appearance"] = {"light": "Light", "dark": "Dark"}.get(st.query_params.get("theme", ""), "Auto")
+    return {"Auto": "auto", "Light": "light", "Dark": "dark"}.get(ss.get("appearance") or "Auto", "auto")
 
+
+def appearance_control():
+    """Small Auto / Light / Dark switch pinned to the top-right corner."""
+    with st.container(key="appbox"):
+        if hasattr(st, "segmented_control"):
+            st.segmented_control("Appearance", ["Auto", "Light", "Dark"], key="appearance", label_visibility="collapsed")
+        else:
+            st.radio("Appearance", ["Auto", "Light", "Dark"], key="appearance", horizontal=True, label_visibility="collapsed")
+
+
+def choice(label, options, key, value, format_func=str, on_change=None, args=()):
+    """A row of buttons to pick one option (falls back to radio buttons on older Streamlit)."""
+    if key not in st.session_state:
+        st.session_state[key] = value
+    if hasattr(st, "segmented_control"):
+        return st.segmented_control(label, options, key=key, format_func=format_func, on_change=on_change, args=args)
+    return st.radio(label, options, key=key, horizontal=True, format_func=format_func, on_change=on_change, args=args)
+
+
+WIDGETS = ('[data-testid="stMarkdownContainer"],[data-testid="stWidgetLabel"],[data-testid="stTab"],[data-testid="stCheckbox"],'
+           '[data-testid="stToggle"],[data-testid="stSlider"],[data-testid="stSelectSlider"],[data-testid="stExpander"],'
+           '[data-testid="stFileUploader"],[data-testid="stAlert"],[data-testid="stColorPicker"],[data-testid="stCaptionContainer"],'
+           '[data-testid="stRadio"],[data-testid="stButtonGroup"]')
 
 CSS_PAGES = """
-:root{--display:'Instrument Serif',Georgia,serif}
-.stApp{background:radial-gradient(900px 500px at 85% -10%,var(--glow1),transparent 60%),radial-gradient(700px 500px at -10% 10%,var(--glow2),transparent 60%),var(--bg)!important;color:var(--ink)}
-.stApp h1,.stApp h2,.stApp h3,.hero{font-family:var(--display)!important;font-weight:400!important;letter-spacing:0!important}
-.stApp h1,.stApp h2,.stApp h3,.stApp [data-testid="stMarkdownContainer"] p,.stApp [data-testid="stWidgetLabel"] *,.stApp [data-testid="stCaptionContainer"] *,
-.stApp [data-testid="stTab"] *,.stApp [data-testid="stRadio"] label *,.stApp [data-testid="stCheckbox"] label *,.stApp [data-testid="stToggle"] label *,
-.stApp [data-testid="stExpander"] summary *,.stApp [data-testid="stFileUploaderDropzone"] *,.stApp [data-testid="stSlider"] *,.stApp [data-testid="stAlertContainer"] *{color:var(--ink)!important}
-.hero{font-size:2.6rem;line-height:1.05;margin:.4rem 0 .2rem;color:var(--ink)}
-.sub{color:var(--muted);margin:0 0 1rem}
-.stTextArea textarea,.stTextInput input{background:var(--field)!important;border:0!important;border-radius:16px!important;color:var(--ink)!important;box-shadow:inset 0 0 0 1px var(--soft2)!important}
-.stTextArea textarea:focus,.stTextInput input:focus{box-shadow:0 0 0 3px rgba(242,184,75,.35)!important}
-[data-testid="stFileUploaderDropzone"]{background:var(--soft)!important;border-radius:16px!important}
-.stButton>button,.stDownloadButton>button{border:0;border-radius:14px;background:var(--soft2);color:var(--ink);font-weight:700}
-.stButton>button:hover,.stDownloadButton>button:hover{background:var(--soft2);filter:brightness(1.12);color:var(--ink)}
-.stButton>button[kind="primary"],.stDownloadButton>button[kind="primary"]{background:linear-gradient(180deg,#ffd37a,#f2b84b);color:#2a1c00;font-weight:800;padding:.7rem 1rem;border-radius:16px}
-.stButton>button:disabled{opacity:.4}
-[class*="st-key-rx_"] button{padding:.5rem 0;border-radius:20px}
-[class*="st-key-rx_"] button p{font-size:2rem;line-height:1.2}
-[data-baseweb="tab-highlight"]{background:var(--gold)!important}
-[data-testid="stPills"] button,[data-testid="stSegmentedControl"] button{border:0!important;border-radius:99px!important;background:var(--chip)!important;color:var(--ink)!important}
-[data-testid="stPills"] button[aria-checked="true"],[data-testid="stPills"] button[aria-pressed="true"]{background:#f2b84b!important;color:#2a1c00!important}
-.tile{background:var(--soft);border-radius:22px;padding:14px 18px}
-.tile b{font-family:var(--display);font-weight:400;font-size:2.2rem;display:block;line-height:1;color:var(--ink)}
-.tile span{color:var(--muted);font-size:.82rem}
-.now{background:rgba(242,184,75,.14);border-radius:22px;padding:14px 18px;margin:.4rem 0 1rem;color:var(--ink)}
-.dot{display:inline-grid;place-items:center;width:36px;height:36px;border-radius:50%;font-weight:800;color:#14102a}
-.who{font-weight:800;color:var(--ink)}.who small{color:var(--muted);font-weight:600;margin-left:6px}
-.snip{color:var(--muted);font-size:.9rem;margin:2px 0 0}
-.done{text-align:center;padding:2rem 0;color:var(--ink)}
+html,body,.stApp,[data-testid="stAppViewContainer"],[data-testid="stMain"]{background:var(--bg)!important;color:var(--ink)}
+:is(""" + WIDGETS + """) *{color:var(--ink)!important}
+:is(""" + WIDGETS + """) :is(p,label,span,div,li,small,summary):not([data-testid="stIconMaterial"]){font-family:var(--body)!important}
+[data-testid="stCaptionContainer"] *,.stApp small{color:var(--muted)!important}
+.stApp h1,.stApp h2,.stApp h3,.stApp [data-testid="stHeading"] *,.hero{font-family:var(--head)!important;font-weight:600!important;letter-spacing:0!important;color:var(--ink)!important}
+.eyebrow{font-family:var(--head);font-weight:600;font-size:.85rem;letter-spacing:.14em;text-transform:uppercase;color:var(--orange);margin:.2rem 0 .1rem}
+.hero{font-size:2.6rem;line-height:1.04;margin:.1rem 0 .3rem}
+.sub{color:var(--muted);font-size:1.05rem;margin:0 0 .9rem;font-weight:600}
+.st-key-appbox{position:fixed;top:10px;right:12px;z-index:1000;width:auto!important;background:var(--card);border:2px solid var(--line);border-radius:99px;padding:2px}
+.st-key-appbox [data-testid="stButtonGroup"] button{min-height:2rem!important;padding:0 .85rem!important;font-size:.85rem!important}
+[class*="st-key-card"]{background:var(--card)!important;border:2px solid var(--line)!important;border-radius:18px!important;padding:.35rem .5rem}
+[data-baseweb="input"],[data-baseweb="base-input"],[data-baseweb="textarea"],[data-testid="stTextInputRootElement"],[data-testid="stTextAreaRootElement"],[data-testid="stNumberInputContainer"]{background:var(--field)!important;border:2px solid var(--line)!important;border-radius:14px!important;box-shadow:none!important}
+[data-baseweb="input"] input,[data-baseweb="base-input"] input,[data-baseweb="textarea"] textarea,.stTextInput input,.stTextArea textarea{background:transparent!important;color:var(--ink)!important;-webkit-text-fill-color:var(--ink)!important;font-family:var(--body)!important;font-size:1.08rem}
+input::placeholder,textarea::placeholder{color:var(--muted)!important;-webkit-text-fill-color:var(--muted)!important;opacity:.8!important}
+[data-baseweb="input"]:focus-within,[data-baseweb="base-input"]:focus-within,[data-baseweb="textarea"]:focus-within,[data-testid="stTextInputRootElement"]:focus-within,[data-testid="stTextAreaRootElement"]:focus-within{border-color:var(--ink)!important;box-shadow:0 0 0 3px var(--yellow)!important}
+.stButton button,.stDownloadButton button{border:2px solid var(--line)!important;border-radius:14px!important;background:var(--card)!important;color:var(--ink)!important;min-height:2.9rem;font-weight:800}
+.stButton button *,.stDownloadButton button *{color:inherit!important;font-family:var(--body)!important}
+.stButton button:hover,.stDownloadButton button:hover{background:var(--soft2)!important}
+.stButton button[kind="primary"],.stButton button[data-testid="stBaseButton-primary"],.stDownloadButton button[kind="primary"]{background:var(--yellow)!important;color:#181A2B!important;border-color:#181A2B!important;font-size:1.1rem}
+.stButton button[kind="primary"] *,.stButton button[data-testid="stBaseButton-primary"] *{color:#181A2B!important;font-family:var(--head)!important;font-weight:600}
+.stButton button:disabled,.stDownloadButton button:disabled{opacity:.45!important}
+[data-testid="stButtonGroup"] button{border:2px solid var(--line)!important;border-radius:99px!important;background:var(--card)!important;color:var(--ink)!important;min-height:2.4rem;font-weight:800}
+[data-testid="stButtonGroup"] button *{color:inherit!important}
+[data-testid="stButtonGroup"] button[aria-checked="true"],[data-testid="stButtonGroup"] button[aria-pressed="true"],[data-testid="stBaseButton-pillsActive"],[data-testid="stBaseButton-segmented_controlActive"]{background:var(--yellow)!important;color:#181A2B!important;border-color:#181A2B!important}
+[data-testid="stButtonGroup"] button[aria-checked="true"] *,[data-testid="stButtonGroup"] button[aria-pressed="true"] *,[data-testid="stBaseButton-pillsActive"] *,[data-testid="stBaseButton-segmented_controlActive"] *{color:#181A2B!important}
+[data-baseweb="tab-list"]{gap:.5rem;border-bottom:2px solid var(--soft2)}
+[data-baseweb="tab"] *{font-family:var(--head)!important;font-weight:600!important;font-size:1.1rem!important;color:var(--muted)!important}
+[data-baseweb="tab"][aria-selected="true"] *{color:var(--ink)!important}
+[data-baseweb="tab-highlight"]{background:var(--yellow)!important;height:4px!important;border-radius:4px}
+[data-baseweb="tab-border"]{background:transparent!important}
+[data-testid="stExpander"] details{border:2px solid var(--line)!important;border-radius:16px!important;background:var(--card)!important}
+[data-testid="stFileUploaderDropzone"]{background:var(--card)!important;border:2px dashed var(--line)!important;border-radius:16px!important}
+[data-testid="stFileUploaderDropzone"] button{background:var(--card)!important;color:var(--ink)!important;border:2px solid var(--line)!important;border-radius:12px!important}
+[data-testid="stFileUploaderDropzone"] button *{color:var(--ink)!important}
+label:has(input[role="switch"]:not(:checked)) > div:nth-of-type(1){background:var(--soft2)!important;box-shadow:inset 0 0 0 2px var(--line)}
+[data-testid="stAlert"]{background:rgba(255,201,60,.25)!important;border:2px solid var(--line)!important;border-radius:14px!important}
+[class*="st-key-rx_"] button{padding:.5rem 0;border-radius:20px!important;min-height:3.6rem}
+[class*="st-key-rx_"] button p{font-size:2rem!important;line-height:1.2}
+[class*="st-key-qf_"] button,[class*="st-key-qr_"] button,[class*="st-key-qa_"] button,[class*="st-key-qx_"] button{min-height:3.1rem;font-size:1.4rem!important}
+[class*="st-key-qf_"] button p,[class*="st-key-qr_"] button p,[class*="st-key-qa_"] button p,[class*="st-key-qx_"] button p{font-size:1.7rem!important;font-weight:800!important;line-height:1}
+.tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:.4rem 0 .8rem}
+@media (max-width:760px){.tiles{grid-template-columns:repeat(2,1fr)}}
+.tile{display:flex;align-items:center;gap:12px;background:var(--card);border:2px solid var(--line);border-radius:18px;padding:12px 14px}
+.num{display:grid;place-items:center;min-width:54px;height:54px;padding:0 14px;border-radius:99px;border:2px solid #181A2B;font-family:var(--head);font-weight:700;font-size:1.4rem;color:#181A2B;white-space:nowrap;flex:none}
+.lab{font-weight:800;color:var(--ink);line-height:1.15;font-size:1.02rem}
+.callout{background:var(--yellow);border:2px solid #181A2B;border-radius:16px;padding:12px 18px;color:#181A2B;font-weight:800;font-size:1.15rem;margin:.2rem 0 .3rem}
+.callout small{font-weight:700;margin-left:8px;color:#181A2B!important}
+.snip{color:var(--muted);font-size:1.05rem;margin:.2rem 0 1rem;font-weight:600}
+.qn{display:grid;place-items:center;width:46px;height:46px;border-radius:50%;border:2px solid #181A2B;font-family:var(--head);font-weight:700;font-size:1.2rem;color:#181A2B}
+.qname{font-family:var(--head);font-weight:600;font-size:1.25rem;color:var(--ink);line-height:1.2}
+.qcat{display:inline-block;margin-left:10px;padding:1px 11px;border-radius:99px;border:2px solid #181A2B;color:#181A2B;font-size:.82rem;font-weight:800;font-family:var(--body);vertical-align:middle}
+.qmeta{color:var(--muted);font-size:.95rem;margin-left:10px;font-weight:700;font-family:var(--body)}
+.qtext{font-size:1.12rem;line-height:1.45;color:var(--ink);margin:.3rem 0 0;font-weight:600}
+.done{text-align:center;padding:1.2rem 0;color:var(--ink)}
 .done .hero{font-size:2.4rem}
-.pos{display:inline-block;background:var(--chip);border-radius:20px;padding:12px 26px;margin-top:.8rem;color:var(--ink)}
-.pos b{font-family:var(--display);font-weight:400;font-size:2.6rem;color:var(--gold);display:block;line-height:1}
+.pos{display:inline-block;background:var(--card);border:2px solid var(--line);border-radius:20px;padding:12px 26px;margin-top:.8rem;color:var(--ink);font-weight:700}
+.pos b{font-family:var(--head);font-weight:600;font-size:2.6rem;color:var(--orange);display:block;line-height:1}
 """
 
 
@@ -1232,6 +1375,15 @@ def react_panel():
         st.caption("Lots of cheering at once! Try again in a moment.")
 
 
+def site_header():
+    with conn() as c:
+        return get_settings(c)["header"] or "Testimony Wall"
+
+
+def page_head(eyebrow, title, sub=""):
+    st.html(f'<div class="eyebrow">{_html.escape(eyebrow)}</div><div class="hero">{title}</div>' + (f'<p class="sub">{sub}</p>' if sub else ""))
+
+
 def share_form():
     ss = st.session_state
     if ss.get("sent"):
@@ -1248,37 +1400,39 @@ def share_form():
             st.rerun()
         return
 
-    st.html('<div class="hero">What has God done for you?</div>'
-            f'<p class="sub">Share it in your own words, up to {MAX_WORDS} words. Long stories are shown in parts.</p>')
+    page_head(site_header(), "What has God done for you?",
+              f"Share it in your own words, up to {MAX_WORDS} words. Long stories are shown in parts.")
     cats = get_cats()
     options = list(cats)
-    if hasattr(st, "pills"):
-        cat = st.pills("Category", options, default=options[0], format_func=lambda k: cats[k][0], label_visibility="collapsed")
-    else:
-        cat = st.radio("Category", options, format_func=lambda k: cats[k][0], horizontal=True)
-    name = st.text_input("Your name (optional)", max_chars=30, placeholder="Leave blank to stay anonymous")
-    body = st.text_area("Your testimony", key="body", height=240, max_chars=6000,
-                        placeholder="Type or paste here. Tip: tap the microphone on your keyboard to speak it.")
-    n = words(body)
-    st.caption(f"{n} / {MAX_WORDS} words" + ("  ·  too long, please shorten it" if n > MAX_WORDS else ""))
-    wait = SEND_COOLDOWN - (time.time() - ss.get("last_sent", 0))
-    if st.button("Send my testimony", type="primary", use_container_width=True, disabled=n < 5 or n > MAX_WORDS):
-        if wait > 0:
-            st.warning(f"Please wait {int(wait) + 1} seconds before sending another.")
+    with st.container(border=True, key="card_form"):
+        st.caption("Pick a category")
+        if hasattr(st, "pills"):
+            cat = st.pills("Category", options, default=options[0], format_func=lambda k: cats[k][0], label_visibility="collapsed")
         else:
-            ss["sent"] = add_testimony(name, body, cat or options[0])
-            ss["last_sent"] = time.time()
-            st.rerun()
+            cat = st.radio("Category", options, format_func=lambda k: cats[k][0], horizontal=True)
+        name = st.text_input("Your name (optional)", max_chars=30, placeholder="Leave blank to stay anonymous")
+        body = st.text_area("Your testimony", key="body", height=240, max_chars=6000,
+                            placeholder="Type or paste here. Tip: tap the microphone on your keyboard to speak it.")
+        n = words(body)
+        st.caption(f"{n} / {MAX_WORDS} words" + ("  ·  too long, please shorten it" if n > MAX_WORDS else ""))
+        wait = SEND_COOLDOWN - (time.time() - ss.get("last_sent", 0))
+        if st.button("Send my testimony", type="primary", use_container_width=True, disabled=n < 5 or n > MAX_WORDS):
+            if wait > 0:
+                st.warning(f"Please wait {int(wait) + 1} seconds before sending another.")
+            else:
+                ss["sent"] = add_testimony(name, body, cat or options[0])
+                ss["last_sent"] = time.time()
+                st.rerun()
 
 
 def view_submit():
-    inject(CSS_CHROME, theme_css(appearance()), CSS_PAGES, ".block-container{max-width:520px;padding-top:1.4rem}")
+    inject(CSS_CHROME, theme_css(appearance()), CSS_PAGES, ".block-container{max-width:560px;padding-top:4.2rem}")
+    appearance_control()
     t_share, t_cheer = st.tabs(["Share a testimony", "Cheer 🙌"])
     with t_share:
         share_form()
     with t_cheer:
         react_panel()
-    st.radio("Appearance", ["Auto", "Light", "Dark"], horizontal=True, key="appearance")
 
 
 # --------------------------------------------------------------------------- #
@@ -1301,22 +1455,26 @@ def view_screen():
 # Page 3: the operator console
 # --------------------------------------------------------------------------- #
 def cmd_text(key, state_key):
+    v = st.session_state.get(state_key)
+    if v is None:
+        return
     with conn(True) as c:
-        put_setting(c, key, st.session_state[state_key].strip())
+        put_setting(c, key, str(v).strip())
 
 
 def view_operator():
-    inject(CSS_CHROME, theme_css(appearance()), CSS_PAGES, ".block-container{max-width:1100px;padding-top:1.6rem}")
+    inject(CSS_CHROME, theme_css(appearance()), CSS_PAGES, ".block-container{max-width:1180px;padding-top:4.2rem}")
+    appearance_control()
     if OPERATOR_PIN and not st.session_state.get("op_ok"):
-        st.html('<div class="hero">Operator console</div><p class="sub">Enter the PIN to continue.</p>')
+        page_head("Admin", "Operator console", "Enter the PIN to continue.")
         pin = st.text_input("PIN", type="password", label_visibility="collapsed")
         if pin and hmac.compare_digest(pin, OPERATOR_PIN):
             st.session_state["op_ok"] = True
             st.rerun()
         return
 
-    st.html('<div class="hero">Operator console</div><p class="sub">Open <b>?view=screen</b> on the projector computer. '
-            'This page only controls it.</p>')
+    page_head(site_header() + " · Admin", "Operator console",
+              "Open <b>?view=screen</b> on the projector computer. This page only controls it.")
     with conn() as c:
         s = get_settings(c)
     tab_q, tab_s, tab_c, tab_d = st.tabs(["Queue", "Screen", "Categories", "Data"])
@@ -1328,46 +1486,50 @@ def view_operator():
         categories_tab()
     with tab_d:
         data_tab()
-    st.radio("Appearance", ["Auto", "Light", "Dark"], horizontal=True, key="appearance")
 
 
 def queue_tab(s):
     guide_active = s["guide_until"] > time.time()
-    a, b, g, c1, c2 = st.columns(5)
+    simulated = stats()["test"]
+    a, b, g = st.columns(3)
     a.button("Pause" if s["running"] else "Go live", on_click=cmd_toggle_run, use_container_width=True, type="primary")
     b.button("Next testimony", on_click=cmd_skip, use_container_width=True)
     g.button("Hide guide" if guide_active else "Show how-to guide", on_click=cmd_guide, args=(not guide_active,),
              use_container_width=True, help="Plays the animated guide on the screen. The queue waits while it is showing.")
+    c1, c2, c3 = st.columns(3)
     c1.button("Approve all waiting", on_click=cmd_approve_all, use_container_width=True)
-    c2.button("Load test: add 100", on_click=cmd_load_test, use_container_width=True)
+    c2.button("Simulate 100 messages", on_click=cmd_load_test, use_container_width=True,
+              help="Adds 100 varied sample testimonies at once to test how the line copes.")
+    c3.button(f"Remove simulated ({simulated})", on_click=cmd_clear_test, use_container_width=True, disabled=simulated == 0)
 
     gc, pc, tc, rc = st.columns([2, 2, 1.3, 1.3])
     gc.slider("Pause between testimonies (seconds)", 1, 10, int(s["gap"]), key="set_gap",
               on_change=cmd_setting, args=("gap", "set_gap"))
     pc.select_slider("Reading pace (words per second)", options=[2.0, 2.4, 2.8, 3.2, 3.6], value=s["pace"], key="set_pace",
                      on_change=cmd_setting, args=("pace", "set_pace"))
-    tc.toggle("Approve automatically", value=s["auto"], key="set_auto", on_change=cmd_setting, args=("auto", "set_auto", bool))
+    tc.toggle("Auto-approve", value=s["auto"], key="set_auto", on_change=cmd_setting, args=("auto", "set_auto", bool))
     rc.toggle("Reactions", value=s["reactions"], key="set_rx", on_change=cmd_setting, args=("reactions", "set_rx", bool),
               help="Switch off if the Wi-Fi gets busy. Phones stop sending reactions straight away.")
 
     @st.fragment(run_every=2)
     def live_panel():
         sn, stt = peek(), stats()
-        cols = st.columns(4)
-        for col, (num, label) in zip(cols, [(stt["received"], "received"), (stt["queued"], "waiting"),
-                                            (stt["shown"], "shown"), (fmt_secs(stt["eta"]), "to clear the line")]):
-            col.html(f'<div class="tile"><b>{num}</b><span>{label}</span></div>')
+        tiles = [(stt["received"], "received", "#FFC93C"), (stt["queued"], "waiting", "#FF7A1A"),
+                 (stt["shown"], "shown", "#7ADFB0"), (fmt_secs(stt["eta"]), "to clear the line", "#9DB4FF")]
+        st.html('<div class="tiles">' + "".join(
+            f'<div class="tile"><span class="num" style="background:{col}">{n}</span><span class="lab">{lab}</span></div>'
+            for n, lab, col in tiles) + '</div>')
 
         if sn["live"]:
             lv = sn["live"]
-            st.html(f'<div class="now"><div class="who">On screen: {_html.escape(lv["name"])}'
+            st.html(f'<div class="callout">On screen: {_html.escape(lv["name"])}'
                     f'<small>part {sn["page_idx"] + 1} of {len(sn["pages"])} · {lv["words"]} words</small></div>'
-                    f'<p class="snip">{_html.escape(lv["text"][:200])}…</p></div>')
+                    f'<p class="snip">{_html.escape(lv["text"][:220])}{"…" if len(lv["text"]) > 220 else ""}</p>')
         else:
             msg = "Pause in progress" if sn["phase"] == "gap" else "Nothing on screen. Waiting for testimonies."
             if sn["guide_on"]:
                 msg = "The how-to guide is showing. The queue is waiting."
-            st.html(f'<div class="now"><div class="who">{msg}</div></div>')
+            st.html(f'<div class="callout">{msg}</div><p class="snip"></p>')
 
         with conn() as c:
             pend = [dict(r) for r in c.execute("SELECT * FROM t WHERE status='pending' ORDER BY sort_key LIMIT 20")]
@@ -1387,10 +1549,15 @@ def queue_tab(s):
 
 
 def screen_tab(s):
+    if "localhost" in PUBLIC_URL:
+        st.warning("PUBLIC_URL is not set, so the QR code points to localhost and will not work on phones. "
+                   "Set the PUBLIC_URL variable to your public address (on Railway: Variables tab).")
+    if not qr_svg(f"{PUBLIC_URL}/?view=submit"):
+        st.error(f"The QR code could not be drawn ({QR_ERROR}). The screen shows the web address instead.")
     st.text_input("Header shown at the top of the screen", value=s["header"], max_chars=40, key="set_header",
                   help="Leave it empty to hide the header.", on_change=cmd_text, args=("header", "set_header"))
-    st.radio("Screen look", ["dark", "light"], index=0 if s["screen_theme"] == "dark" else 1, horizontal=True,
-             format_func=str.title, key="set_theme", on_change=cmd_text, args=("screen_theme", "set_theme"))
+    choice("Screen look", ["dark", "light"], "set_theme", s["screen_theme"], format_func=str.title,
+           on_change=cmd_text, args=("screen_theme", "set_theme"))
     st.toggle("Show the QR code on the screen", value=s["show_qr"], key="set_qr",
               on_change=cmd_setting, args=("show_qr", "set_qr", bool))
     st.toggle("Show the ranking meter (which kinds of testimonies are most common tonight)", value=s["show_meter"], key="set_meter",
@@ -1478,7 +1645,7 @@ def data_tab():
         return
 
     locked = ss.get("del_locked_until", 0) - time.time()
-    scope = st.radio("What should be deleted?", ["Testimonies already shown", "Everything"], key="del_scope")
+    scope = choice("What should be deleted?", ["Testimonies already shown", "Everything"], "del_scope", "Testimonies already shown") or "Testimonies already shown"
     pw = st.text_input("Delete password", type="password", key="del_pw_in")
     sure = st.checkbox("Yes, delete. A backup copy is saved first.", key="del_sure")
     if locked > 0:
@@ -1510,26 +1677,27 @@ def data_tab():
 
 def rows(items, kind):
     allc = get_cats(False)
-    for it in items:
+    for n, it in enumerate(items, 1):
         label, color = cat_info(it["cat"], allc)
-        left, mid, b1, b2 = st.columns([0.5, 6, 0.9, 0.9], vertical_alignment="center")
-        left.html(f'<span class="dot" style="background:{color}">{it["name"][:1].upper()}</span>')
-        mid.html(f'<div class="who">{_html.escape(it["name"])}<small>{_html.escape(label)} · {it["words"]} words</small></div>'
-                 f'<p class="snip">{_html.escape(it["text"][:140])}{"…" if len(it["text"]) > 140 else ""}</p>')
-        if kind == "q":
-            b1.button("↑", key=f"f{it['id']}", help="Move to the front", on_click=cmd_front, args=(it["id"],))
-            b2.button("✕", key=f"r{it['id']}", help="Remove", on_click=cmd_set_status, args=(it["id"], "rejected"))
-        else:
-            b1.button("✓", key=f"a{it['id']}", help="Approve", on_click=cmd_set_status, args=(it["id"], "queued"))
-            b2.button("✕", key=f"x{it['id']}", help="Reject", on_click=cmd_set_status, args=(it["id"], "rejected"))
+        text = it["text"]
+        excerpt = text[:240] + ("…" if len(text) > 240 else "")
+        with st.container(border=True, key=f"card_{kind}{it['id']}"):
+            left, mid, b1, b2 = st.columns([0.8, 7, 1, 1], vertical_alignment="center")
+            left.html(f'<span class="qn" style="background:{color}">{n}</span>')
+            mid.html(f'<div class="qname">{_html.escape(it["name"])}<span class="qcat" style="background:{color}">{_html.escape(label)}</span>'
+                     f'<span class="qmeta">{it["words"]} words</span></div><p class="qtext">{_html.escape(excerpt)}</p>')
+            if kind == "q":
+                b1.button("↑", key=f"qf_{it['id']}", help="Move to the front", on_click=cmd_front, args=(it["id"],), use_container_width=True)
+                b2.button("✕", key=f"qr_{it['id']}", help="Remove", on_click=cmd_set_status, args=(it["id"], "rejected"), use_container_width=True)
+            else:
+                b1.button("✓", key=f"qa_{it['id']}", help="Approve", on_click=cmd_set_status, args=(it["id"], "queued"), use_container_width=True)
+                b2.button("✕", key=f"qx_{it['id']}", help="Reject", on_click=cmd_set_status, args=(it["id"], "rejected"), use_container_width=True)
 
 
-# --------------------------------------------------------------------------- #
-# Router
-# --------------------------------------------------------------------------- #
 def landing():
-    inject(CSS_CHROME, theme_css("auto"), CSS_PAGES, ".block-container{max-width:520px;padding-top:3rem}")
-    st.html('<div class="hero">Testimony Wall</div><p class="sub">Choose a page.</p>')
+    inject(CSS_CHROME, theme_css(appearance()), CSS_PAGES, ".block-container{max-width:520px;padding-top:4.2rem}")
+    appearance_control()
+    page_head("Testimony Wall", "Choose a page")
     for label, view in [("Send a testimony (phones)", "submit"), ("Full-screen display (projector)", "screen"),
                         ("Operator console (media desk)", "operator")]:
         st.html(f'<p><a href="?view={view}" target="_self" style="color:#f2b84b;font-weight:700">{label}</a></p>')
