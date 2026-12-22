@@ -16,10 +16,12 @@ Start it:  python server.py          (starts Streamlit for you on an internal po
 Settings:  PORT                public port (Railway sets this)           default 8080
            STREAMLIT_PORT      internal Streamlit port                    default 8502
            TESTIMONY_DB        database file                              default testimonies.db
-           LOADTEST_KEY        optional; lets loadtest.py flag its messages as simulated
+           LOADTEST_KEY        secret word that unlocks /stress (the stress-test page) and lets loadtest.py flag its
+                               messages as simulated. Leave it unset to switch the stress page off.
 """
 import asyncio
 import atexit
+import hmac
 import json
 import os
 import random
@@ -242,7 +244,7 @@ async def api_submit(request: Request):
     if submit_q.qsize() > QUEUE_LIMIT:
         return JSONResponse({"ok": False, "error": "busy", "retry": True}, status_code=503)
     last_submit[did] = now
-    test = bool(LOADTEST_KEY) and request.headers.get("x-loadtest") == LOADTEST_KEY
+    test = key_ok(request.headers.get("x-loadtest"))
     fut = asyncio.get_running_loop().create_future()
     if rid:
         inflight[rid] = fut
@@ -280,6 +282,54 @@ async def api_react(request: Request):
             buckets[kind] += n
             left -= n
     return JSONResponse({"ok": True, "on": True})
+
+
+def key_ok(k):
+    return bool(LOADTEST_KEY) and hmac.compare_digest(str(k or ""), LOADTEST_KEY)
+
+
+def clear_test():
+    c = db()
+    try:
+        c.execute("BEGIN IMMEDIATE")
+        c.execute("UPDATE engine SET phase='idle', live_id=NULL, page_idx=0 WHERE live_id IN (SELECT id FROM t WHERE test=1)")
+        n = c.execute("SELECT COUNT(*) FROM t WHERE test=1").fetchone()[0]
+        c.execute("DELETE FROM t WHERE test=1")
+        c.execute("COMMIT")
+        return n
+    except Exception:
+        if c.in_transaction:
+            c.execute("ROLLBACK")
+        raise
+    finally:
+        c.close()
+
+
+async def stress_page(request: Request):
+    return HTMLResponse(STRESS_HTML, headers={"Cache-Control": "no-store"})
+
+
+async def api_time(request: Request):
+    """The server clock in milliseconds, so several devices can start a test at the same moment."""
+    return JSONResponse({"t": time.time() * 1000}, headers={"Cache-Control": "no-store"})
+
+
+async def api_stress_check(request: Request):
+    try:
+        data = json.loads(await request.body())
+    except ValueError:
+        data = {}
+    return JSONResponse({"enabled": bool(LOADTEST_KEY), "ok": key_ok(data.get("key"))})
+
+
+async def api_stress_clear(request: Request):
+    try:
+        data = json.loads(await request.body())
+    except ValueError:
+        data = {}
+    if not key_ok(data.get("key")):
+        return JSONResponse({"ok": False}, status_code=403)
+    return JSONResponse({"ok": True, "removed": await asyncio.to_thread(clear_test)})
 
 
 async def phone_page(request: Request):
@@ -374,6 +424,10 @@ app = Starlette(
         Route("/", root, methods=ALL),
         Route("/share", phone_page),
         Route("/healthz", healthz),
+        Route("/stress", stress_page),
+        Route("/api/time", api_time),
+        Route("/api/stress/check", api_stress_check, methods=["POST"]),
+        Route("/api/stress/clear", api_stress_clear, methods=["POST"]),
         Route("/api/config", api_config),
         Route("/api/submit", api_submit, methods=["POST"]),
         Route("/api/react", api_react, methods=["POST"]),
@@ -633,6 +687,343 @@ setInterval(function(){
 },1000+Math.random()*400);
 renderBar();
 check();
+})();
+</script>
+</body>
+</html>
+'''
+
+
+# --------------------------------------------------------------------------- #
+# The stress-test page (private: needs the LOADTEST_KEY)
+# --------------------------------------------------------------------------- #
+STRESS_HTML = r'''<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Stress test</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@400;500;600;700&family=Nunito+Sans:wght@400;600;700;800&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#F5EFE3;--card:#FFFDF8;--ink:#181A2B;--muted:#555468;--line:#181A2B;--soft2:rgba(24,26,43,.14);--field:#FFFDF8;
+ --yellow:#FFC93C;--orange:#FF7A1A;--mint:#7ADFB0;--peri:#9DB4FF;--red:#E5484D;
+ --head:'Fredoka','Trebuchet MS',system-ui,sans-serif;--body:'Nunito Sans','Segoe UI',system-ui,-apple-system,sans-serif;color-scheme:light}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#181A2B;--card:#262A45;--ink:#FFFDF8;--muted:#B7B3C9;--line:rgba(255,253,248,.4);--soft2:rgba(255,253,248,.18);--field:#1D2038;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#181A2B;--card:#262A45;--ink:#FFFDF8;--muted:#B7B3C9;--line:rgba(255,253,248,.4);--soft2:rgba(255,253,248,.18);--field:#1D2038;color-scheme:dark}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--body);-webkit-font-smoothing:antialiased}
+body{padding:max(14px,env(safe-area-inset-top)) 16px max(40px,env(safe-area-inset-bottom))}
+button,input,select{font:inherit;color:inherit}
+:focus-visible{outline:3px solid var(--yellow);outline-offset:2px}
+.appsw{position:fixed;top:max(10px,env(safe-area-inset-top));right:12px;z-index:20;display:flex;gap:2px;padding:2px;border-radius:99px;background:var(--card);border:2px solid var(--line)}
+.appsw button{border:0;border-radius:99px;padding:5px 12px;background:transparent;font-weight:800;font-size:13px;cursor:pointer}
+.appsw button[aria-pressed="true"]{background:var(--yellow);color:#181A2B}
+.wrap{max-width:760px;margin:0 auto;padding-top:46px}
+.eyebrow{font-family:var(--head);font-weight:600;font-size:13px;letter-spacing:.14em;text-transform:uppercase;color:var(--orange);margin:0 0 4px}
+h1{font-family:var(--head);font-weight:600;font-size:38px;line-height:1.04;margin:0 0 8px}
+h2{font-family:var(--head);font-weight:600;font-size:22px;margin:0 0 10px}
+.sub{margin:0 0 16px;color:var(--muted);font-weight:600;font-size:17px;line-height:1.4}
+.card{background:var(--card);border:2px solid var(--line);border-radius:20px;padding:16px;margin-bottom:16px}
+.warn{background:rgba(255,201,60,.28);border:2px solid var(--line);border-radius:16px;padding:12px 16px;font-weight:700;font-size:15px;line-height:1.45;margin-bottom:16px}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.lbl{display:block;font-weight:800;font-size:14px;margin:14px 0 6px}
+.lbl:first-child{margin-top:0}
+input[type=text],input[type=password],input[type=number]{width:100%;border:2px solid var(--line);border-radius:14px;background:var(--field);padding:11px 14px;font-size:17px;font-weight:700}
+input[type=number]{width:130px}
+.chip{border:2px solid var(--line);background:var(--card);border-radius:99px;padding:7px 14px;font-weight:800;font-size:15px;cursor:pointer}
+.chip[aria-pressed="true"]{background:var(--yellow);color:#181A2B;border-color:#181A2B}
+.chk{display:flex;gap:10px;align-items:flex-start;font-weight:700;font-size:16px;margin:10px 0;cursor:pointer}
+.chk input{width:22px;height:22px;margin:1px 0 0;accent-color:var(--orange);flex:none}
+.chk small{display:block;color:var(--muted);font-weight:600;font-size:14px}
+.btn{border:2px solid var(--line);background:var(--card);border-radius:14px;padding:11px 18px;font-weight:800;font-size:16px;cursor:pointer}
+.btn.primary{background:var(--yellow);color:#181A2B;border-color:#181A2B;font-family:var(--head);font-weight:600;font-size:20px}
+.btn.fire{width:100%;min-height:68px;background:var(--orange);color:#181A2B;border:2px solid #181A2B;border-radius:20px;font-family:var(--head);font-weight:600;font-size:24px;box-shadow:0 6px 0 rgba(24,26,43,.28);margin-top:8px}
+.btn.fire:active{transform:translateY(3px);box-shadow:0 3px 0 rgba(24,26,43,.28)}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.msg{min-height:22px;margin-top:10px;font-weight:700;font-size:15px;color:#d6334d}
+.count{font-family:var(--head);font-weight:700;font-size:96px;line-height:1;text-align:center;color:var(--orange);margin:6px 0}
+.cdsub{text-align:center;font-weight:800;color:var(--muted)}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:12px 0}
+.tile{display:flex;align-items:center;gap:12px;border:2px solid var(--line);border-radius:18px;padding:12px;background:var(--card)}
+.num{display:grid;place-items:center;min-width:52px;height:52px;padding:0 12px;border-radius:99px;border:2px solid #181A2B;font-family:var(--head);font-weight:700;font-size:22px;color:#181A2B;white-space:nowrap}
+.lab{font-weight:800;line-height:1.15}
+.bar{height:16px;border-radius:99px;border:2px solid var(--line);overflow:hidden;background:var(--field)}
+.bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--orange),var(--yellow));transition:width .15s}
+.facts{margin:14px 0 0;padding:0;list-style:none;display:grid;gap:6px;font-weight:700;font-size:15.5px}
+.facts b{font-family:var(--head);font-weight:600}
+.pill{display:inline-block;border:2px solid #181A2B;border-radius:99px;padding:1px 10px;font-weight:800;font-size:13px;color:#181A2B}
+a.btn{text-decoration:none;display:inline-block;color:var(--ink)}
+[hidden]{display:none!important}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<div class="appsw" role="group" aria-label="Appearance">
+  <button type="button" data-m="auto" aria-pressed="true">Auto</button><button type="button" data-m="light" aria-pressed="false">Light</button><button type="button" data-m="dark" aria-pressed="false">Dark</button>
+</div>
+<main class="wrap">
+  <div class="eyebrow">Private tool</div>
+  <h1>Stress test</h1>
+  <p class="sub">Pretend to be a crowd of phones. Every message is flagged as a test, so one tap on “Remove simulated” in the admin page clears them.</p>
+
+  <section class="card" id="lock">
+    <h2>Unlock</h2>
+    <label class="lbl" for="key">Test key (the LOADTEST_KEY variable in Railway)</label>
+    <input type="password" id="key" autocomplete="off" placeholder="Type the key">
+    <div class="row" style="margin-top:12px"><button class="btn primary" id="unlock" type="button">Unlock</button></div>
+    <div class="msg" id="lockmsg" role="status" aria-live="polite"></div>
+  </section>
+
+  <div id="tool" hidden>
+    <div class="warn">This sends real requests to the real queue, and the testimonies show on the projected screen like any others. Only run it when you are ready to watch the screen, and clear them afterwards.</div>
+
+    <section class="card">
+      <h2>1. How many phones?</h2>
+      <div class="row" id="presets" role="group" aria-label="Number of phones"></div>
+      <label class="lbl" for="n">Or type a number (1 to 5000)</label>
+      <input type="number" id="n" min="1" max="5000" value="100">
+      <div class="msg" id="nwarn" style="color:var(--muted)"></div>
+    </section>
+
+    <section class="card">
+      <h2>2. What does each phone do?</h2>
+      <label class="chk"><input type="checkbox" id="oTest" checked><span>Send a testimony<small>Each phone sends one, with its own name, category and text.</small></span></label>
+      <label class="chk"><input type="checkbox" id="oLong" checked><span>Include a few long testimonies<small>About 1 in 12 is a long story that shows in several parts.</small></span></label>
+      <label class="chk"><input type="checkbox" id="oRx" checked><span>Tap reactions afterwards<small>Each phone sends a few batches of 😊 👏 ❤️ 🙌 😮, like the Cheer button.</small></span></label>
+      <label class="lbl" for="batches">Reaction batches per phone</label>
+      <input type="number" id="batches" min="1" max="20" value="3">
+    </section>
+
+    <section class="card">
+      <h2>3. When?</h2>
+      <div class="row" role="group" aria-label="Timing">
+        <button class="chip" type="button" data-t="now" aria-pressed="true">All at the same instant (after 3-2-1)</button>
+        <button class="chip" type="button" data-t="sync" aria-pressed="false">Synced start across devices</button>
+        <button class="chip" type="button" data-t="spread" aria-pressed="false">Spread out</button>
+      </div>
+      <p class="sub" id="tnote" style="margin:12px 0 0;font-size:15px"></p>
+      <div id="spreadBox" hidden><label class="lbl" for="spread">Spread over how many seconds?</label><input type="number" id="spread" min="1" max="600" value="10"></div>
+      <div class="msg" id="clock" style="color:var(--muted)"></div>
+    </section>
+
+    <button class="btn fire" id="fire" type="button">🔥 Fire</button>
+    <div class="msg" id="firemsg" role="status" aria-live="polite"></div>
+
+    <section class="card" id="cdbox" hidden>
+      <div class="cdsub">Firing in</div>
+      <div class="count" id="cd">3</div>
+      <div class="cdsub" id="cdat"></div>
+      <div class="row" style="justify-content:center;margin-top:10px"><button class="btn" id="cancel" type="button">Cancel</button></div>
+    </section>
+
+    <section class="card" id="res" hidden>
+      <h2 id="rtitle">Results</h2>
+      <div class="bar" aria-hidden="true"><i id="rbar"></i></div>
+      <div class="tiles">
+        <div class="tile"><span class="num" style="background:#7ADFB0" id="rSaved">0</span><span class="lab">saved</span></div>
+        <div class="tile"><span class="num" style="background:#FF7A1A" id="rFail">0</span><span class="lab">failed</span></div>
+        <div class="tile"><span class="num" style="background:#FFC93C" id="rRetry">0</span><span class="lab">retries</span></div>
+        <div class="tile"><span class="num" style="background:#9DB4FF" id="rRx">0</span><span class="lab">reaction requests ok</span></div>
+      </div>
+      <ul class="facts" id="facts"></ul>
+      <div class="row" style="margin-top:16px">
+        <button class="btn" id="again" type="button">Fire again</button>
+        <button class="btn" id="clear" type="button">Remove simulated messages</button>
+        <a class="btn" href="/?view=operator" target="_blank" rel="noopener">Open the admin page</a>
+      </div>
+      <div class="msg" id="clearmsg" style="color:var(--muted)"></div>
+    </section>
+  </div>
+</main>
+<script>
+(function(){
+"use strict";
+var $=function(id){return document.getElementById(id)};
+var key=(function(){try{return localStorage.getItem("stresskey")||""}catch(e){return ""}})(),offset=0,rtt=0,mode="now",cats=["healing"],pending=null,run=null;
+function sleep(ms){return new Promise(function(r){setTimeout(r,ms)})}
+function pick(a){return a[Math.floor(Math.random()*a.length)]}
+function serverNow(){return Date.now()+offset}
+function clockText(ms){return new Date(ms).toISOString().slice(11,23)}
+
+/* ---- appearance ---- */
+function setMode(m){
+  try{localStorage.setItem("mode",m)}catch(e){}
+  if(m==="auto")document.documentElement.removeAttribute("data-theme");else document.documentElement.setAttribute("data-theme",m);
+  [].forEach.call(document.querySelectorAll(".appsw button"),function(b){b.setAttribute("aria-pressed",String(b.dataset.m===m))});
+}
+[].forEach.call(document.querySelectorAll(".appsw button"),function(b){b.onclick=function(){setMode(b.dataset.m)}});
+try{setMode(localStorage.getItem("mode")||"auto")}catch(e){setMode("auto")}
+
+/* ---- unlock ---- */
+function unlocked(){
+  $("lock").hidden=true;$("tool").hidden=false;
+  fetch("/api/config",{cache:"no-store"}).then(function(r){return r.json()}).then(function(j){if(j.cats&&j.cats.length)cats=j.cats.map(function(c){return c.k})}).catch(function(){});
+  syncClock();
+}
+function tryKey(k){
+  return fetch("/api/stress/check",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({key:k})}).then(function(r){return r.json()});
+}
+$("unlock").onclick=function(){
+  tryKey($("key").value).then(function(j){
+    if(!j.enabled){$("lockmsg").textContent="The stress test is switched off. Add a LOADTEST_KEY variable in Railway to turn it on.";return}
+    if(!j.ok){$("lockmsg").textContent="That key is not right.";return}
+    key=$("key").value;try{localStorage.setItem("stresskey",key)}catch(e){}unlocked();
+  }).catch(function(){$("lockmsg").textContent="Could not reach the server."});
+};
+$("key").addEventListener("keydown",function(e){if(e.key==="Enter")$("unlock").click()});
+if(key)tryKey(key).then(function(j){if(j.ok)unlocked();else{try{localStorage.removeItem("stresskey")}catch(e){}}}).catch(function(){});
+
+/* ---- clock sync: lets several devices fire at the same moment ---- */
+async function syncClock(){
+  var best=null;
+  for(var i=0;i<7;i++){
+    var c0=Date.now(),t0=performance.now();
+    try{
+      var j=await (await fetch("/api/time",{cache:"no-store"})).json(),r=performance.now()-t0;
+      var off=j.t-(c0+r/2);
+      if(!best||r<best.r)best={r:r,off:off};
+    }catch(e){}
+    await sleep(60);
+  }
+  if(best){offset=best.off;rtt=best.r;$("clock").textContent="Clock synced with the server (within about "+Math.max(1,Math.round(rtt/2))+" ms).";}
+  else $("clock").textContent="Could not sync the clock.";
+}
+
+/* ---- settings ---- */
+var PRESETS=[100,500,1000,4000];
+PRESETS.forEach(function(v){
+  var b=document.createElement("button");b.type="button";b.className="chip";b.textContent=String(v);b.setAttribute("aria-pressed",String(v===100));
+  b.onclick=function(){$("n").value=v;nchange()};$("presets").appendChild(b);
+});
+function nchange(){
+  var n=+$("n").value||0;
+  [].forEach.call($("presets").children,function(b){b.setAttribute("aria-pressed",String(+b.textContent===n))});
+  $("nwarn").textContent=n>200?"A single browser sends about 100 to 250 requests truly in parallel. The rest start the moment a slot frees up, a fraction of a second later. For a harder test, use “Synced start” on several devices, or the loadtest.py script.":"";
+}
+$("n").addEventListener("input",nchange);
+var NOTES={now:"A 3-2-1 countdown, then every phone sends in the same instant.",
+  sync:"Open this page on several devices (or tabs) and tap Fire on each before the next 10-second mark of the server clock. They all send on that mark, to the millisecond.",
+  spread:"Phones send at random moments over the time you choose. A gentler test."};
+function setT(t){
+  mode=t;
+  [].forEach.call(document.querySelectorAll("[data-t]"),function(b){b.setAttribute("aria-pressed",String(b.dataset.t===t))});
+  $("tnote").textContent=NOTES[t];$("spreadBox").hidden=t!=="spread";
+}
+[].forEach.call(document.querySelectorAll("[data-t]"),function(b){b.onclick=function(){setT(b.dataset.t)}});
+setT("now");nchange();
+
+/* ---- the test texts ---- */
+var SHORT=[
+ "God healed my mother after months in the hospital and the whole family is rejoicing today.",
+ "I lost my job in March and this week a new one came through, exactly when the rent was due.",
+ "After seven years of waiting, my wife and I welcomed our baby girl on Tuesday. Every prayer was heard.",
+ "We were travelling at night when a tyre burst and the car stopped inches from the barrier. Nobody was hurt.",
+ "I passed my final exams after failing twice. I almost gave up, but this church kept praying for me.",
+ "I was promoted this month after six years in the same position. Thank you, Lord, for opening that door.",
+ "My son needed school fees by Friday and we had nothing. On Thursday evening a payment arrived, the exact amount.",
+ "I forgave my brother this year after ten years of silence. Yesterday we shared a meal together for the first time."];
+var LONG="I finally paid off the last of my debts this week. Four years ago I owed more than I earned in a year. God taught me how to walk out of it. I want to encourage anyone who feels trapped: begin with one small step, keep praying, and do not hide it from your family. My wife and I made a plan, we stopped spending on things we did not need, and we gave our tithe even when it was hard. Some months we had nothing left and still the lights stayed on and the children ate. Then a contract came that doubled my income. Today the envelope that says paid in full is on our fridge, and every time I see it I say thank you. If you are in the middle of it right now, keep going. The season changes.";
+
+/* ---- firing ---- */
+function readOpts(){
+  return {n:Math.max(1,Math.min(5000,+$("n").value||100)),test:$("oTest").checked,long:$("oLong").checked,rx:$("oRx").checked,
+          batches:Math.max(1,Math.min(20,+$("batches").value||3)),spread:mode==="spread"?Math.max(1,Math.min(600,+$("spread").value||10)):0};
+}
+$("fire").onclick=function(){
+  var o=readOpts();
+  if(!o.test&&!o.rx){$("firemsg").textContent="Pick at least one thing for the phones to do.";return}
+  $("firemsg").textContent="";
+  var now=serverNow(),at;
+  if(mode==="sync")at=Math.ceil((now+4000)/10000)*10000;else at=now+3000;
+  pending={at:at,o:o,cancelled:false};
+  $("cdbox").hidden=false;$("res").hidden=true;$("fire").disabled=true;
+  $("cdat").textContent=mode==="sync"?"Everyone who tapped Fire sends at "+clockText(at).slice(0,8)+" (server clock)":"";
+  tickCountdown();
+};
+$("cancel").onclick=function(){if(pending)pending.cancelled=true;pending=null;$("cdbox").hidden=true;$("fire").disabled=false};
+function tickCountdown(){
+  var p=pending;if(!p||p.cancelled)return;
+  var left=p.at-serverNow();
+  $("cd").textContent=String(Math.max(0,Math.ceil(left/1000)));
+  if(left>40){setTimeout(tickCountdown,Math.min(left-35,100));return}
+  while(serverNow()<p.at){}                       // the last few milliseconds: wait without sleeping, to land on the mark
+  pending=null;$("cdbox").hidden=true;go(p.o,serverNow());
+}
+
+function go(o,firedAt){
+  var r={id:Math.random().toString(36).slice(2,8),o:o,firedAt:firedAt,t0:performance.now(),started:[],lat:[],saved:0,failed:0,retries:0,errors:{},
+         rxOk:0,rxFail:0,done:0,inflight:0,peak:0,finished:false,end:0};
+  run=r;$("res").hidden=false;$("rtitle").textContent="Running…";$("clearmsg").textContent="";
+  var tasks=[];
+  for(var i=0;i<o.n;i++){                          // every phone starts its first request in this one loop, in the same instant
+    if(o.spread)tasks.push(sleep(Math.random()*o.spread*1000).then(phone.bind(null,i,r)));else tasks.push(phone(i,r));
+  }
+  Promise.all(tasks).then(function(){r.finished=true;r.end=performance.now();render()});
+  var iv=setInterval(function(){render();if(r.finished)clearInterval(iv)},150);
+}
+function track(r,d){r.inflight+=d;if(r.inflight>r.peak)r.peak=r.inflight}
+async function phone(i,r){
+  var o=r.o,did="stress-"+r.id+"-"+i;
+  if(o.test){
+    var body=JSON.stringify({did:did,rid:did+"-r",name:"Test "+String(i+1).padStart(3,"0"),text:(o.long&&Math.random()<0.08)?LONG:pick(SHORT),cat:pick(cats)});
+    var t0=performance.now(),ok=false;r.started.push(t0);
+    for(var a=0;a<5&&!ok;a++){
+      try{
+        track(r,1);
+        var resp=await fetch("/api/submit",{method:"POST",headers:{"Content-Type":"application/json","X-Loadtest":key},body:body});
+        track(r,-1);
+        var j=await resp.json().catch(function(){return{}});
+        if(resp.ok&&j.ok){ok=true;break}
+        if(resp.status===502||resp.status===503||resp.status===504){r.retries++;await sleep(700+Math.random()*2800);continue}
+        r.errors[resp.status]=(r.errors[resp.status]||0)+1;break;
+      }catch(e){track(r,-1);r.retries++;await sleep(900+Math.random()*3000)}
+    }
+    r.lat.push(performance.now()-t0);if(ok)r.saved++;else r.failed++;
+  }
+  if(o.rx){
+    for(var b=0;b<o.batches;b++){
+      await sleep(1000+Math.random()*400);
+      try{
+        track(r,1);
+        var rr=await fetch("/api/react",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({did:did,counts:{clap:1+Math.floor(Math.random()*4),love:Math.floor(Math.random()*3),hallelujah:Math.floor(Math.random()*2)}})});
+        track(r,-1);
+        if(rr.ok)r.rxOk++;else r.rxFail++;
+      }catch(e){track(r,-1);r.rxFail++}
+    }
+  }
+  r.done++;
+}
+function q(a,p){return a.length?a[Math.min(a.length-1,Math.floor(a.length*p))]:0}
+function ms(x){return x>=1000?(x/1000).toFixed(2)+" s":Math.round(x)+" ms"}
+function render(){
+  var r=run;if(!r)return;
+  $("rSaved").textContent=r.saved;$("rFail").textContent=r.failed;$("rRetry").textContent=r.retries;$("rRx").textContent=r.rxOk;
+  $("rbar").style.width=(r.done/r.o.n*100)+"%";
+  var lat=r.lat.slice().sort(function(a,b){return a-b}),f=[];
+  var sp=r.started.length?Math.max.apply(null,r.started)-Math.min.apply(null,r.started):0;
+  if(r.o.test){
+    f.push("<li><b>Burst:</b> "+r.started.length+" requests started within "+(sp<1?"under 1 ms":ms(sp))+(r.o.spread?" (spread on purpose)":"")+".</li>");
+    f.push("<li><b>Most requests in flight at once (from this browser):</b> "+r.peak+".</li>");
+    if(lat.length)f.push("<li><b>Time to be saved:</b> median "+ms(q(lat,.5))+" · slowest 5% over "+ms(q(lat,.95))+" · slowest "+ms(lat[lat.length-1])+".</li>");
+    var errs=Object.keys(r.errors);if(errs.length)f.push("<li><b>Errors:</b> "+errs.map(function(k){return k+" × "+r.errors[k]}).join(", ")+".</li>");
+  }
+  if(r.o.rx)f.push("<li><b>Reaction requests:</b> "+r.rxOk+" ok, "+r.rxFail+" failed.</li>");
+  f.push("<li><b>Fired at</b> "+clockText(r.firedAt)+" (server clock).</li>");
+  if(r.finished){
+    $("rtitle").textContent=(r.failed||r.rxFail)?"Finished, with some failures":"Finished: everything went through";
+    f.push("<li><b>Total time:</b> "+ms(r.end-r.t0)+".</li>");$("fire").disabled=false;
+  }
+  $("facts").innerHTML=f.join("");
+}
+$("again").onclick=function(){$("fire").click();window.scrollTo(0,document.body.scrollHeight)};
+$("clear").onclick=function(){
+  $("clearmsg").textContent="Removing…";
+  fetch("/api/stress/clear",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({key:key})})
+    .then(function(r){return r.json()}).then(function(j){$("clearmsg").textContent=j.ok?("Removed "+j.removed+" simulated messages."):"Could not remove them."})
+    .catch(function(){$("clearmsg").textContent="Could not reach the server."});
+};
 })();
 </script>
 </body>

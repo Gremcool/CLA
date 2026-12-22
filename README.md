@@ -34,7 +34,18 @@ Two programs run together, started by one command:
 - If the server is busy, the phone page retries by itself after a random pause, so phones do not all retry together.
 - The Reactions switch in the admin page still turns reactions off for everyone within seconds.
 
-## Testing it
+## Stress test page
+Open `https://your-app.up.railway.app/stress`. It is private: it only works with the key you set in the `LOADTEST_KEY` variable
+(if the variable is not set, the page is switched off). Pick how many phones (100, 500, 1000, 4000 or any number up to 5000)
+and when they fire:
+- **All at the same instant**: a 3-2-1 countdown, then every phone sends in the same moment.
+- **Synced start across devices**: open the page on several devices, tap Fire on each, and they all send on the same
+  10-second mark of the server clock (within a few milliseconds of each other).
+- **Spread out**: phones send at random moments over the seconds you choose.
+Every message is flagged as simulated; the page has a button to remove them, and so does the admin page.
+One browser can only send about 100 to 250 requests truly in parallel; use several devices, or loadtest.py, for harder tests.
+
+## Testing it from a computer
     pip install aiohttp
     python loadtest.py https://your-app.up.railway.app 4000 --key YOUR_LOADTEST_KEY
 
