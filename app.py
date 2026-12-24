@@ -37,7 +37,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ven
 
 import streamlit as st
 
-from core import (BLOCKED, DEFAULT_CATS, DEFAULTS, MAX_WORDS, PAGE_WORDS, REACTION_LABELS, REACTIONS, SCHEMA,
+from core import (QUEUE_SUMS, eta_secs, BLOCKED, DEFAULT_CATS, DEFAULTS, MAX_WORDS, PAGE_WORDS, REACTION_LABELS, REACTIONS, SCHEMA,
                   SEND_COOLDOWN, ensure_db, is_flagged, paginate, queue_estimate, read_settings, words)
 
 st.set_page_config(
@@ -87,9 +87,9 @@ def init_db():
 
 
 @contextmanager
-def conn(write=False):
+def conn(write=False, timeout=15):
     init_db()
-    c = sqlite3.connect(DB_PATH, timeout=15, isolation_level=None)
+    c = sqlite3.connect(DB_PATH, timeout=timeout, isolation_level=None)
     c.row_factory = sqlite3.Row
     try:
         if write:
@@ -473,8 +473,8 @@ def snapshot(c, e, s, now):
 
 def tick():
     """Called by the screen page every half second."""
-    now = time.time()
-    with conn(True) as c:
+    with conn(True, timeout=2) as c:        # never wait long: the screen has to keep moving
+        now = time.time()                   # read once the lock is ours, so waiting for it can never shorten a testimony
         s, e = get_settings(c), load_engine(c)
         guide_on = s["guide_until"] > now
         if s["running"]:
@@ -492,6 +492,17 @@ def tick():
         return snapshot(c, e, s, now)
 
 
+def safe_tick():
+    """tick(), but if the database is busy (for example in the middle of a huge burst) keep showing the current state."""
+    try:
+        return tick()
+    except sqlite3.OperationalError:
+        try:
+            return peek()
+        except Exception:
+            return None
+
+
 def peek():
     now = time.time()
     with conn() as c:
@@ -503,9 +514,8 @@ def stats():
         s = get_settings(c)
         counts = {r["status"]: r["n"] for r in c.execute("SELECT status, COUNT(*) n FROM t GROUP BY status")}
         e = load_engine(c)
-        eta = 0.0
-        for r in c.execute("SELECT pages FROM t WHERE status='queued'"):
-            eta += read_secs(json.loads(r["pages"]), s["pace"]) + s["gap"]
+        nq, wq, pq = c.execute(QUEUE_SUMS).fetchone()
+        eta = eta_secs(nq, wq, pq, s["pace"], s["gap"])
         if e["phase"] == "show" and e["live_id"]:
             live = get_t(c, e["live_id"])
             eta += max(0, read_secs(json.loads(live["pages"]), s["pace"]) - elapsed_in(e, live, s, time.time()))
@@ -969,10 +979,28 @@ def stage_html(sn):
     header = f'<header class="hdr">{head}</header>' if head else ""
     corner = (f'<div class="qrc">{qr}<small>Scan to share</small></div>'
               if sn["show_qr"] and ph in ("show", "gap") else "")
-    meter = meter_html(sn["counts"]) if sn["show_meter"] else ""
     guide = guide_html(qr, sn["guide_url"]) if (sn["guide_on"] or (ph == "idle" and sn["guide_idle"])) else ""
     light = " light" if sn["screen_theme"] == "light" else ""
-    return f'<div class="stage{light}"><div class="layer">{inner}</div>{header}{meter}{corner}{guide}</div>'
+    return f'<div class="stage{light}"><div class="layer">{inner}</div>{header}{corner}{guide}</div>'
+
+
+def meter_layer(sn, counts):
+    """The ranking meter, in its own layer so that its changing numbers never redraw the testimony."""
+    if not sn["show_meter"] or sn["guide_on"] or (sn["phase"] == "idle" and sn["guide_idle"]):
+        return ""
+    m = meter_html(counts)
+    if not m:
+        return ""
+    return f'<div class="stage mlayer{" light" if sn["screen_theme"] == "light" else ""}">{m}</div>'
+
+
+def meter_counts(sn):
+    ss = st.session_state
+    shown = ss.get("meter_shown")
+    if shown is None or sn["now"] - ss.get("meter_at", 0) >= 4 or sum(sn["counts"].values()) < sum(shown.values()):
+        ss["meter_shown"] = shown = dict(sn["counts"])
+        ss["meter_at"] = sn["now"]
+    return shown
 
 
 def fx_html(sn):
@@ -985,12 +1013,12 @@ def fx_html(sn):
         fresh = new_reactions(ss["rx_last"])
         if fresh:
             ss["rx_last"] = fresh[-1]["id"]
-        taps = [(r["id"] * 10 + i, r["kind"]) for r in fresh for i in range(min(r["n"], 6))]
-        for rid, kind in (taps if len(taps) <= 10 else random.sample(taps, 10)):   # never draw a flood
+        taps = [(r["id"] * 10 + i, r["kind"]) for r in fresh for i in range(min(r["n"], 3))]
+        for rid, kind in (taps if len(taps) <= 3 else random.sample(taps, 3)):     # never draw a flood
             ss["rx_live"].append((rid, kind, now))
     else:
         ss["rx_last"], ss["rx_live"] = max_reaction_id(), []
-    ss["rx_live"] = [x for x in ss["rx_live"] if now - x[2] < 4.4][-60:]
+    ss["rx_live"] = [x for x in ss["rx_live"] if now - x[2] < 4.4][-24:]
     out = []
     for rid, kind, born in ss["rx_live"]:
         r = random.Random(rid)
@@ -1142,6 +1170,7 @@ html,body,.stApp,[data-testid="stAppViewContainer"],[data-testid="stMain"],secti
 .stage.light .gsteps li{background:var(--card);border-color:rgba(24,26,43,.35)}
 .stage.light .gsteps p{color:#555468}
 /* ----- floating reactions ----- */
+.mlayer{pointer-events:none}
 .fxl{position:fixed;inset:0;z-index:1004;container-type:size;--u:min(1cqw,1.778cqh);pointer-events:none;overflow:hidden}
 .fl{position:absolute;bottom:calc(var(--u)*19);line-height:1;animation:flup 4.2s ease-out both}
 @keyframes flup{0%{transform:translate(0,0) scale(.6);opacity:0}8%{opacity:1}100%{transform:translate(var(--dx),calc(var(--u)*-42)) scale(1.35);opacity:0}}
@@ -1359,10 +1388,16 @@ def view_screen():
 
     @st.fragment(run_every=0.5)
     def loop():
-        sn = tick()
-        st.html(bg_html(sn["scene"], sn["prev_scene"], sn["screen_theme"] == "light"))
-        st.html(stage_html(sn))
-        st.html(fx_html(sn))
+        ss = st.session_state
+        sn = safe_tick()
+        if sn is not None:
+            try:
+                ss["screen_parts"] = (bg_html(sn["scene"], sn["prev_scene"], sn["screen_theme"] == "light"),
+                                      stage_html(sn), meter_layer(sn, meter_counts(sn)), fx_html(sn))
+            except Exception as ex:                      # keep showing the last good picture
+                print("screen refresh skipped:", type(ex).__name__, ex, flush=True)
+        for part in ss.get("screen_parts", ("", "", "", "")):
+            st.html(part or "<span></span>")
 
     loop()
 
@@ -1427,7 +1462,7 @@ def queue_tab(s):
     rc.toggle("Reactions", value=s["reactions"], key="set_rx", on_change=cmd_setting, args=("reactions", "set_rx", bool),
               help="Switch off if the Wi-Fi gets busy. Phones stop sending reactions straight away.")
 
-    @st.fragment(run_every=2)
+    @st.fragment(run_every=3)
     def live_panel():
         sn, stt = peek(), stats()
         tiles = [(stt["received"], "received", "#FFC93C"), (stt["queued"], "waiting", "#FF7A1A"),
@@ -1449,7 +1484,8 @@ def queue_tab(s):
 
         with conn() as c:
             pend = [dict(r) for r in c.execute("SELECT * FROM t WHERE status='pending' ORDER BY sort_key LIMIT 20")]
-            queue = [dict(r) for r in c.execute("SELECT * FROM t WHERE status='queued' ORDER BY sort_key,id LIMIT 25")]
+            queue = [dict(r) for r in c.execute(
+                "SELECT * FROM t WHERE status='queued' ORDER BY sort_key,id LIMIT ?", (25 if stt["queued"] <= 200 else 10,))]
         if pend:
             st.subheader(f"Needs review ({stt['pending']})")
             rows(pend, "pend")

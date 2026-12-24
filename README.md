@@ -45,6 +45,15 @@ and when they fire:
 Every message is flagged as simulated; the page has a button to remove them, and so does the admin page.
 One browser can only send about 100 to 250 requests truly in parallel; use several devices, or loadtest.py, for harder tests.
 
+## Keeping the projector steady during big bursts
+- The screen never waits more than 2 seconds for the database, and if it is busy it keeps showing what it has instead of an error.
+- The screen's clock is read only after it has the database, so waiting can never shorten a testimony.
+- Submissions are prepared first and saved in short batches, so the screen is never kept waiting.
+- The ranking meter updates at most every 4 seconds and has its own layer, so its changing numbers never redraw the testimony.
+- At most 24 reaction emojis are on screen at once.
+- With thousands of testimonies waiting, the admin page lists only the first 10 and refreshes every 3 seconds.
+- Run the stress page from a different device than the projector, and keep the admin page closed during very large tests.
+
 ## Testing it from a computer
     pip install aiohttp
     python loadtest.py https://your-app.up.railway.app 4000 --key YOUR_LOADTEST_KEY

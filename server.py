@@ -51,7 +51,7 @@ UPSTREAM = f"http://127.0.0.1:{ST_PORT}"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 QUEUE_LIMIT = 20000          # refuse new submissions beyond this many waiting to be saved (protects memory)
-BATCH_MAX = 500              # most submissions saved in one database transaction
+BATCH_MAX = 200              # most submissions saved in one database transaction (small, so the screen is never kept waiting)
 REACT_PER_REQUEST = 8        # most taps one phone can add per request
 REACT_MIN_GAP = 0.7          # seconds between two reaction requests from one phone
 
@@ -86,29 +86,35 @@ def load_config():
     return cfg, s, [c_["k"] for c_ in cats]
 
 
-def write_batch(batch):
-    """Saves a batch of submissions in ONE transaction. Returns one result per submission."""
+def prepare(batch):
+    """The slow part (splitting into parts, counting words), done BEFORE the database is locked."""
+    return [(name, text, cat, test, core.words(text), json.dumps(core.paginate(text)), core.is_flagged(text))
+            for name, text, cat, test in batch]
+
+
+def write_batch(prepared):
+    """Saves a batch of submissions in ONE short transaction. Returns one result per submission."""
     c = db()
     try:
         c.execute("BEGIN IMMEDIATE")
         s = core.read_settings(c)
         valid = [r[0] for r in c.execute("SELECT key FROM categories WHERE active=1 ORDER BY sort, rowid")]
         n, w, p = c.execute(core.QUEUE_SUMS).fetchone()
-        now, out = time.time(), []
-        for name, text, cat, test in batch:
+        base = max(c.execute("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='t'),0)").fetchone()[0],
+                   c.execute("SELECT COALESCE(MAX(id),0) FROM t").fetchone()[0])
+        now, rows, out = time.time(), [], []
+        for k, (name, text, cat, test, wc, pages, flagged) in enumerate(prepared, 1):
             if cat not in valid:
                 cat = valid[0] if valid else "healing"
-            wc = core.words(text)
-            status = "queued" if (s["auto"] and not core.is_flagged(text)) else "pending"
-            cur = c.execute(
-                "INSERT INTO t(name,text,cat,status,sort_key,words,pages,created,test) VALUES(?,?,?,?,0,?,?,?,?)",
-                (name, text, cat, status, wc, json.dumps(core.paginate(text)), now, 1 if test else 0))
-            c.execute("UPDATE t SET sort_key=id WHERE id=?", (cur.lastrowid,))
+            status = "queued" if (s["auto"] and not flagged) else "pending"
+            tid = base + k
+            rows.append((tid, name, text, cat, status, float(tid), wc, pages, now, 1 if test else 0))
             if status == "queued":
                 out.append({"ok": True, "status": "queued", "pos": n + 1, "eta": round(core.eta_secs(n, w, p, s["pace"], s["gap"]))})
                 n, w, p = n + 1, w + wc, p + (wc + core.PAGE_WORDS - 1) // core.PAGE_WORDS
             else:
                 out.append({"ok": True, "status": "pending", "pos": 0, "eta": 0})
+        c.executemany("INSERT INTO t(id,name,text,cat,status,sort_key,words,pages,created,test) VALUES(?,?,?,?,?,?,?,?,?,?)", rows)
         c.execute("COMMIT")
         return out
     except Exception:
@@ -157,7 +163,8 @@ async def writer_loop():
         while len(batch) < BATCH_MAX and not submit_q.empty():
             batch.append(submit_q.get_nowait())
         try:
-            results = await asyncio.to_thread(write_batch, [(b[0], b[1], b[2], b[3]) for b in batch])
+            prepared = await asyncio.to_thread(prepare, [(b[0], b[1], b[2], b[3]) for b in batch])
+            results = await asyncio.to_thread(write_batch, prepared)
             for b, r in zip(batch, results):
                 if not b[4].done():
                     b[4].set_result(r)
@@ -166,6 +173,7 @@ async def writer_loop():
             for b in batch:
                 if not b[4].done():
                     b[4].set_result({"ok": False, "error": "busy", "retry": True})
+        await asyncio.sleep(0.02)                       # a breath between batches, so other writers (the screen) get in
 
 
 async def reactions_loop():
@@ -777,7 +785,7 @@ a.btn{text-decoration:none;display:inline-block;color:var(--ink)}
   </section>
 
   <div id="tool" hidden>
-    <div class="warn">This sends real requests to the real queue, and the testimonies show on the projected screen like any others. Only run it when you are ready to watch the screen, and clear them afterwards.</div>
+    <div class="warn">This sends real requests to the real queue, and the testimonies show on the projected screen like any others. Only run it when you are ready to watch the screen, and clear them afterwards. Run it from a different device than the projector, so the projector&rsquo;s browser is not kept busy.</div>
 
     <section class="card">
       <h2>1. How many phones?</h2>
