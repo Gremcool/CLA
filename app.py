@@ -266,12 +266,12 @@ def queue_position(c, tid, s):
     row = c.execute("SELECT status FROM t WHERE id=?", (tid,)).fetchone()
     if not row or row[0] != "queued":
         return 0, 0
-    pos, eta = queue_estimate(c, tid, s["pace"], s["gap"])
+    pos, eta = queue_estimate(c, tid, s["pace"], s["gap_eff"])
     e = load_engine(c)
     if e["phase"] == "show" and e["live_id"]:                       # plus what is left of the testimony on screen
         live = get_t(c, e["live_id"])
         left = read_secs(json.loads(live["pages"]), s["pace"]) - elapsed_in(e, live, s, time.time())
-        eta += max(0, left) + s["gap"]
+        eta += max(0, left) + s["gap_eff"]
     return pos, eta
 
 
@@ -307,6 +307,25 @@ def cmd_skip():
             finish_live(c, e, get_t(c, e["live_id"]), s, now)
         elif e["phase"] == "gap":
             e["phase"] = "idle"
+        save_engine(c, e)
+
+
+def cmd_adjust(seconds):
+    """seconds > 0 shortens what is on screen by that long; seconds < 0 adds time.
+    It only ever changes the part (or pause) that is showing now, so it can never skip several testimonies at once."""
+    with conn(True, timeout=5) as c:
+        now = time.time()
+        s, e = get_settings(c), load_engine(c)
+        if e["phase"] == "show":
+            total = e["dur"]
+        elif e["phase"] == "gap":
+            total = e["gap_dur"]
+        else:
+            return
+        ref = now if s["running"] else (e["paused_at"] or now)
+        remaining = total - (ref - e["t0"])
+        new_left = min(300.0, max(0.3, remaining - seconds))
+        e["t0"] = ref - (total - new_left)
         save_engine(c, e)
 
 
@@ -417,9 +436,9 @@ def assign_scene(c, e, t):
 
 def finish_live(c, e, live, s, at):
     if live:
-        c.execute("UPDATE t SET status='done' WHERE id=?", (live["id"],))
+        c.execute("UPDATE t SET status='done' WHERE id=? AND status='live'", (live["id"],))
         e["last_name"] = live["name"]
-    e.update(phase="gap", live_id=None, t0=at, gap_dur=s["gap"], page_idx=0)
+    e.update(phase="gap", live_id=None, t0=at, gap_dur=s["gap_eff"], page_idx=0)   # no pause at all when the thank-you is off
     nxt = first_queued(c)
     if nxt:                       # change the backdrop during the pause
         assign_scene(c, e, nxt)
@@ -448,7 +467,9 @@ def step(c, e, s, now):
     if e["phase"] == "idle":
         nxt = first_queued(c)
         if nxt:
-            c.execute("UPDATE t SET status='live' WHERE id=?", (nxt["id"],))
+            took = c.execute("UPDATE t SET status='live' WHERE id=? AND status='queued'", (nxt["id"],))
+            if took.rowcount != 1:                     # already taken: never show the same testimony twice
+                return True
             assign_scene(c, e, nxt)
             pages = json.loads(nxt["pages"])
             e.update(phase="show", live_id=nxt["id"], page_idx=0, t0=now, dur=page_secs(pages[0], s["pace"]))
@@ -515,7 +536,7 @@ def stats():
         counts = {r["status"]: r["n"] for r in c.execute("SELECT status, COUNT(*) n FROM t GROUP BY status")}
         e = load_engine(c)
         nq, wq, pq = c.execute(QUEUE_SUMS).fetchone()
-        eta = eta_secs(nq, wq, pq, s["pace"], s["gap"])
+        eta = eta_secs(nq, wq, pq, s["pace"], s["gap_eff"])
         if e["phase"] == "show" and e["live_id"]:
             live = get_t(c, e["live_id"])
             eta += max(0, read_secs(json.loads(live["pages"]), s["pace"]) - elapsed_in(e, live, s, time.time()))
@@ -611,7 +632,11 @@ def logo_uri(version):
         return ""
     with conn() as c:
         r = c.execute("SELECT mime,data FROM assets WHERE k='logo'").fetchone()
-    return f"data:{r['mime']};base64,{base64.b64encode(r['data']).decode()}" if r else ""
+    if not r:
+        return ""
+    ext = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/svg+xml": "svg"}.get(r["mime"], "img")
+    url = static_file(f"logo/{hashlib.sha1(r['data']).hexdigest()[:16]}.{ext}", r["data"])
+    return url or f"data:{r['mime']};base64,{base64.b64encode(r['data']).decode()}"
 
 
 def _hash_pw(pw, salt):
@@ -692,6 +717,24 @@ SVG_CSS = """.tw{animation:tw 4s ease-in-out infinite}@keyframes tw{0%,100%{opac
 .sway.b{animation-duration:7s;animation-delay:-2s}@keyframes sway{from{transform:skewX(-3deg)}to{transform:skewX(3deg)}}"""
 
 
+STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+
+
+def static_file(rel, data):
+    """Saves a file under static/ (once) and returns its web address, or '' if that folder cannot be written."""
+    try:
+        path = os.path.join(STATIC_DIR, rel)
+        if not os.path.exists(path):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, path)
+        return "/app/static/" + rel.replace(os.sep, "/")
+    except OSError:
+        return ""
+
+
 def svg_img(svg, cls="", alt=""):
     """Streamlit's HTML cleaner removes inline <svg>, but keeps images, so pictures are sent as embedded images."""
     uri = "data:image/svg+xml;base64," + base64.b64encode(svg.encode("utf-8")).decode()
@@ -699,8 +742,10 @@ def svg_img(svg, cls="", alt=""):
 
 
 def _svg(inner):
-    return svg_img('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" preserveAspectRatio="xMidYMid slice">'
-                   f'<style>{SVG_CSS}</style>{inner}</svg>', "svgi")
+    svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" preserveAspectRatio="xMidYMid slice">'
+           f'<style>{SVG_CSS}</style>{inner}</svg>')
+    url = static_file(f"art/{hashlib.sha1(svg.encode()).hexdigest()[:16]}.svg", svg.encode())   # a small file, kept by the browser
+    return f'<img class="svgi" src="{url}" alt="">' if url else svg_img(svg, "svgi")
 
 
 def _stars(r, n, maxy):
@@ -893,6 +938,9 @@ def qr_svg(url):
         h = re.search(r'\bheight="(\d+)"', m.group(1))
         svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w.group(1)} {h.group(1)}" '
                f'shape-rendering="crispEdges">' + svg[m.end():])
+        url = static_file(f"qr/{hashlib.sha1(svg.encode()).hexdigest()[:16]}.svg", svg.encode())
+        if url:
+            return f'<img class="qrimg" src="{url}" alt="QR code: scan to share a testimony">'
         return svg_img(svg, "qrimg", "QR code: scan to share a testimony")
     except Exception as ex:                      # never leave the page blank: callers show the web address instead
         QR_ERROR = f"{type(ex).__name__}: {ex}"
@@ -909,7 +957,7 @@ def qr_or_link(url, cls=""):
 
 def bg_html(scene, prev, light=False):
     under = f'<div class="bgL">{scene_markup(prev)}</div>' if prev and prev != scene and prev in SCENES else ""
-    return (f'{under}<div class="bgL fade">{scene_markup(scene)}</div><div class="motes">{motes_markup()}</div>'
+    return (f'{under}<div class="bgL fade">{scene_markup(scene)}</div>'
             f'<div class="scrim{" light" if light else ""}"></div>')
 
 
@@ -958,7 +1006,7 @@ def stage_html(sn):
         live, pages, i = sn["live"], sn["pages"], sn["page_idx"]
         n, page = len(pages), sn["pages"][sn["page_idx"]]
         text = ("“" if i == 0 else "") + _html.escape(page) + ("”" if i == n - 1 else "")
-        inner = (f'<div class="pgwrap {"pa" if i % 2 == 0 else "pb"}">'
+        inner = (f'<div class="pgwrap {"pa" if sn.get("seq", i) % 2 == 0 else "pb"}">'
                  f'<p class="s-text" style="font-size:calc(var(--u)*{font_k(words(page))})">{text}</p>'
                  f'<div class="s-name">– {_html.escape(live["name"])}</div></div>')
     elif ph == "gap":
@@ -1385,12 +1433,17 @@ def view_submit():
 # --------------------------------------------------------------------------- #
 def view_screen():
     inject(CSS_CHROME, CSS_SCREEN)
+    st.html(f'<div class="motes">{motes_markup()}</div>')          # sent once; it never changes
 
     @st.fragment(run_every=0.5)
     def loop():
         ss = st.session_state
         sn = safe_tick()
         if sn is not None:
+            shown = (sn["phase"], sn["live_id"], sn["page_idx"])
+            if ss.get("disp_key") != shown:                # something new is on screen: flip the animation name
+                ss["disp_key"], ss["disp_seq"] = shown, ss.get("disp_seq", 0) + 1
+            sn["seq"] = ss.get("disp_seq", 0)
             try:
                 ss["screen_parts"] = (bg_html(sn["scene"], sn["prev_scene"], sn["screen_theme"] == "light"),
                                       stage_html(sn), meter_layer(sn, meter_counts(sn)), fx_html(sn))
@@ -1447,20 +1500,28 @@ def queue_tab(s):
     b.button("Next testimony", on_click=cmd_skip, use_container_width=True)
     g.button("Hide guide" if guide_active else "Show how-to guide", on_click=cmd_guide, args=(not guide_active,),
              use_container_width=True, help="Plays the animated guide on the screen. The queue waits while it is showing.")
+    st.caption("On screen now: too long? Cut it short. Too fast? Add time.")
+    t1, t2, t3 = st.columns(3)
+    t1.button("Shorter by 10 s", on_click=cmd_adjust, args=(10,), use_container_width=True)
+    t2.button("Shorter by 5 s", on_click=cmd_adjust, args=(5,), use_container_width=True)
+    t3.button("Add 5 s", on_click=cmd_adjust, args=(-5,), use_container_width=True)
     c1, c2, c3 = st.columns(3)
     c1.button("Approve all waiting", on_click=cmd_approve_all, use_container_width=True)
     c2.button("Simulate 100 messages", on_click=cmd_load_test, use_container_width=True,
               help="Adds 100 varied sample testimonies at once to test how the line copes.")
     c3.button(f"Remove simulated ({simulated})", on_click=cmd_clear_test, use_container_width=True, disabled=simulated == 0)
 
-    gc, pc, tc, rc = st.columns([2, 2, 1.3, 1.3])
-    gc.slider("Pause between testimonies (seconds)", 1, 10, int(s["gap"]), key="set_gap",
-              on_change=cmd_setting, args=("gap", "set_gap"))
+    gc, pc = st.columns(2)
+    gc.slider("Pause between testimonies (seconds)", 1, 10, int(s["gap"]), key="set_gap", disabled=not s["show_thanks"],
+              help="Used while the thank-you slide is on.", on_change=cmd_setting, args=("gap", "set_gap"))
     pc.select_slider("Reading pace (words per second)", options=[2.0, 2.4, 2.8, 3.2, 3.6], value=s["pace"], key="set_pace",
                      on_change=cmd_setting, args=("pace", "set_pace"))
+    tc, rc, hc = st.columns(3)
     tc.toggle("Auto-approve", value=s["auto"], key="set_auto", on_change=cmd_setting, args=("auto", "set_auto", bool))
     rc.toggle("Reactions", value=s["reactions"], key="set_rx", on_change=cmd_setting, args=("reactions", "set_rx", bool),
               help="Switch off if the Wi-Fi gets busy. Phones stop sending reactions straight away.")
+    hc.toggle("Thank-you slide", value=s["show_thanks"], key="q_thanks", on_change=cmd_setting, args=("show_thanks", "q_thanks", bool),
+              help="Off: each testimony goes straight to the next, with no pause.")
 
     @st.fragment(run_every=3)
     def live_panel():
@@ -1473,8 +1534,10 @@ def queue_tab(s):
 
         if sn["live"]:
             lv = sn["live"]
+            ref = sn["now"] if sn["running"] else (sn["paused_at"] or sn["now"])
+            left = max(0, round(sn["dur"] - (ref - sn["t0"])))
             st.html(f'<div class="callout">On screen: {_html.escape(lv["name"])}'
-                    f'<small>part {sn["page_idx"] + 1} of {len(sn["pages"])} · {lv["words"]} words</small></div>'
+                    f'<small>part {sn["page_idx"] + 1} of {len(sn["pages"])} · {lv["words"]} words · about {left} s left</small></div>'
                     f'<p class="snip">{_html.escape(lv["text"][:220])}{"…" if len(lv["text"]) > 220 else ""}</p>')
         else:
             msg = "Pause in progress" if sn["phase"] == "gap" else "Nothing on screen. Waiting for testimonies."
@@ -1514,8 +1577,7 @@ def screen_tab(s):
               on_change=cmd_setting, args=("show_qr", "set_qr", bool))
     st.toggle("Show the ranking meter (which kinds of testimonies are most common tonight)", value=s["show_meter"], key="set_meter",
               on_change=cmd_setting, args=("show_meter", "set_meter", bool))
-    st.toggle("Show a short thank-you between testimonies", value=s["show_thanks"], key="set_thanks",
-              on_change=cmd_setting, args=("show_thanks", "set_thanks", bool))
+    st.caption("The thank-you slide has its own switch on the Queue tab.")
 
     st.subheader("How-to guide")
     st.caption("An animated guide (scan, open the link, type, send). Show it from the Queue tab at the start or any time. "

@@ -45,6 +45,24 @@ and when they fire:
 Every message is flagged as simulated; the page has a button to remove them, and so does the admin page.
 One browser can only send about 100 to 250 requests truly in parallel; use several devices, or loadtest.py, for harder tests.
 
+## Running the show
+- **Thank-you slide** (Queue tab): switch it off and each testimony goes straight to the next, with no pause and no blank screen.
+- **On screen now** (Queue tab): "Shorter by 10 s", "Shorter by 5 s" and "Add 5 s" change only the part showing right now. They can never skip
+  several testimonies, and pressing them over and over is safe. The panel also shows about how many seconds are left.
+- **Next testimony** skips the one on screen. **Pause** freezes the clock.
+- **Reading pace** changes how long every testimony stays up.
+- A testimony is marked as live in one step and can never be shown twice. Long testimonies are split into parts that never lose or repeat words.
+
+## Why the projector no longer shows "Cached ForwardMsg MISS"
+Streamlit keeps large messages in a cache and sends short references to them. The projector page used to send big pictures
+(the backdrop art, your logo, the QR code) inside every refresh, so it lived on that cache, and a missed reference shows a
+"Connection error" box. Now:
+- Pictures are small files in the `static` folder that the browser downloads once and keeps. The biggest message the screen sends is now under 1 KB
+  and the whole page uses about 7 KB per second.
+- Streamlit's message cache is switched off (`--global.minCachedMessageSize`, set by server.py and in `.streamlit/config.toml`).
+- If an error box ever does appear on the projector page, the page reloads itself within a few seconds. (This repair is added by server.py.)
+- The `static` folder is created for you. The files inside are made automatically; you do not need to commit them.
+
 ## Keeping the projector steady during big bursts
 - The screen never waits more than 2 seconds for the database, and if it is busy it keeps showing what it has instead of an error.
 - The screen's clock is read only after it has the database, so waiting can never shorten a testimony.

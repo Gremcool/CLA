@@ -35,7 +35,7 @@ async def phone(i, client, base, spread, react_batches, headers, out):
             await r.read()
     except Exception:
         out["config_fail"] += 1
-    body = {"did": did, "rid": f"{did}-r", "name": f"Phone {i}", "text": random.choice(TEXTS), "cat": "healing"}
+    body = {"did": did, "rid": f"{did}-r", "name": f"Phone {i}", "text": f"[Test {i + 1}] " + random.choice(TEXTS), "cat": "healing"}
     t0 = time.time()
     ok = False
     for attempt in range(5):                       # same retry behaviour as the real phone page

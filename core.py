@@ -1,5 +1,6 @@
 """Pieces shared by the Streamlit app (app.py) and the fast phone server (server.py).
 Nothing in here imports Streamlit, so the phone server stays light."""
+import json
 import re
 import sqlite3
 
@@ -52,6 +53,12 @@ def ensure_db(path):
         c.execute("ALTER TABLE t ADD COLUMN test INTEGER DEFAULT 0")
     if "n" not in [r[1] for r in c.execute("PRAGMA table_info(reactions)")]:     # made before batched reactions existed
         c.execute("ALTER TABLE reactions ADD COLUMN n INTEGER DEFAULT 1")
+    if not c.execute("SELECT 1 FROM settings WHERE k='pages_v2'").fetchone():      # once: repair parts saved by the older splitting code
+        for tid, text, pages in c.execute("SELECT id, text, pages FROM t").fetchall():
+            fresh = json.dumps(paginate(text))
+            if fresh != pages:
+                c.execute("UPDATE t SET pages=? WHERE id=?", (fresh, tid))
+        c.execute("INSERT OR IGNORE INTO settings(k,v) VALUES('pages_v2','1')")
     if not c.execute("SELECT 1 FROM settings WHERE k='cats_seeded'").fetchone():
         for i, (k, label, color) in enumerate(DEFAULT_CATS):
             c.execute("INSERT OR IGNORE INTO categories VALUES(?,?,?,?,1)", (k, label, color, i))
@@ -64,6 +71,7 @@ def ensure_db(path):
 def read_settings(c):
     d = {**DEFAULTS, **{r[0]: r[1] for r in c.execute("SELECT k,v FROM settings")}}
     return {"gap": float(d["gap"]), "pace": float(d["pace"]),
+            "gap_eff": float(d["gap"]) if d["show_thanks"] == "1" else 0.0,      # the pause actually used: none when the thank-you is off
             "auto": d["auto"] == "1", "running": d["running"] == "1",
             "header": d["header"], "show_qr": d["show_qr"] == "1",
             "show_thanks": d["show_thanks"] == "1", "logo_v": d["logo_v"],
@@ -108,8 +116,9 @@ def paginate(text):
         cw += w
     if cur:
         pages.append(" ".join(cur))
-    if len(pages) > 1 and words(pages[-1]) < 15:      # avoid a tiny last part
-        pages[-2] += " " + pages.pop()
+    if len(pages) > 1 and words(pages[-1]) < 15:      # avoid a tiny last part: fold it into the one before
+        last = pages.pop()
+        pages[-1] += " " + last
     return pages or [text]
 
 

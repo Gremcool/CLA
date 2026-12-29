@@ -14,3 +14,7 @@ hideTopBar = true
 
 [server]
 headless = true
+enableStaticServing = true
+
+[global]
+minCachedMessageSize = 1000000000

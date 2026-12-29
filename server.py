@@ -88,8 +88,14 @@ def load_config():
 
 def prepare(batch):
     """The slow part (splitting into parts, counting words), done BEFORE the database is locked."""
-    return [(name, text, cat, test, core.words(text), json.dumps(core.paginate(text)), core.is_flagged(text))
-            for name, text, cat, test in batch]
+    out = []
+    for name, text, cat, test in batch:
+        try:
+            pages = core.paginate(text)
+        except Exception:                      # one odd testimony must never fail everybody else's in the same batch
+            pages = [text]
+        out.append((name, text, cat, test, core.words(text), json.dumps(pages), core.is_flagged(text)))
+    return out
 
 
 def write_batch(prepared):
@@ -110,7 +116,7 @@ def write_batch(prepared):
             tid = base + k
             rows.append((tid, name, text, cat, status, float(tid), wc, pages, now, 1 if test else 0))
             if status == "queued":
-                out.append({"ok": True, "status": "queued", "pos": n + 1, "eta": round(core.eta_secs(n, w, p, s["pace"], s["gap"]))})
+                out.append({"ok": True, "status": "queued", "pos": n + 1, "eta": round(core.eta_secs(n, w, p, s["pace"], s["gap_eff"]))})
                 n, w, p = n + 1, w + wc, p + (wc + core.PAGE_WORDS - 1) // core.PAGE_WORDS
             else:
                 out.append({"ok": True, "status": "pending", "pos": 0, "eta": 0})
@@ -366,15 +372,29 @@ async def root(request: Request):
     return await proxy_http(request)
 
 
+SELF_HEAL = (b'<script>(function(){var bad=0;setInterval(function(){var d=document.querySelector(\'[role="dialog"]\');'
+             b'var t=d?(d.innerText||""):"";if(/connection error|websocket|forwardmsg|connection failed/i.test(t))bad++;else bad=0;'
+             b'if(bad>=3)location.reload()},2000)})();</script>')
+
+
 async def proxy_http(request: Request):
     url = UPSTREAM + request.url.path + (("?" + request.url.query) if request.url.query else "")
     headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP}
+    screen = request.method == "GET" and request.url.path == "/" and request.query_params.get("view") == "screen"
+    if screen:
+        headers["accept-encoding"] = "identity"          # so the small page can be read and extended below
     try:
         body = await request.body()
         req = client.build_request(request.method, url, headers=headers, content=body)
         r = await client.send(req, stream=True)
     except (httpx.ConnectError, httpx.ConnectTimeout):
         return HTMLResponse(STARTING, status_code=503)
+    if screen and "text/html" in r.headers.get("content-type", ""):
+        html = await r.aread()
+        await r.aclose()
+        html = html.replace(b"</body>", SELF_HEAL + b"</body>", 1)
+        keep = {k: v for k, v in r.headers.items() if k.lower() not in {"connection", "keep-alive", "transfer-encoding", "content-length", "content-encoding"}}
+        return Response(html, status_code=r.status_code, headers=keep)
     out = {k: v for k, v in r.headers.items() if k.lower() not in {"connection", "keep-alive", "transfer-encoding"}}
     return StreamingResponse(r.aiter_raw(), status_code=r.status_code, headers=out, background=BackgroundTask(r.aclose))
 
@@ -975,7 +995,7 @@ function track(r,d){r.inflight+=d;if(r.inflight>r.peak)r.peak=r.inflight}
 async function phone(i,r){
   var o=r.o,did="stress-"+r.id+"-"+i;
   if(o.test){
-    var body=JSON.stringify({did:did,rid:did+"-r",name:"Test "+String(i+1).padStart(3,"0"),text:(o.long&&Math.random()<0.08)?LONG:pick(SHORT),cat:pick(cats)});
+    var body=JSON.stringify({did:did,rid:did+"-r",name:"Test "+String(i+1).padStart(3,"0"),text:"[Test "+(i+1)+"] "+((o.long&&Math.random()<0.08)?LONG:pick(SHORT)),cat:pick(cats)});
     var t0=performance.now(),ok=false;r.started.push(t0);
     for(var a=0;a<5&&!ok;a++){
       try{
@@ -1051,7 +1071,9 @@ def start_streamlit():
         [sys.executable, "-m", "streamlit", "run", os.path.join(HERE, "app.py"),
          "--server.port", str(ST_PORT), "--server.address", "127.0.0.1", "--server.headless", "true",
          "--server.enableCORS", "false", "--server.enableXsrfProtection", "false",
-         "--server.fileWatcherType", "none", "--browser.gatherUsageStats", "false"],
+         "--server.fileWatcherType", "none", "--browser.gatherUsageStats", "false",
+         "--server.enableStaticServing", "true",           # pictures are served as files, not inside every message
+         "--global.minCachedMessageSize", "1000000000"],  # switch off Streamlit's message cache (source of "Cached ForwardMsg MISS")
         cwd=HERE, env=env)
 
 
@@ -1074,6 +1096,9 @@ def stop_streamlit(*_):
 
 def main():
     core.ensure_db(DB_PATH)
+    os.makedirs(os.path.join(HERE, "static", "art"), exist_ok=True)       # Streamlit only serves static/ if it exists at start-up
+    os.makedirs(os.path.join(HERE, "static", "logo"), exist_ok=True)
+    os.makedirs(os.path.join(HERE, "static", "qr"), exist_ok=True)
     atexit.register(stop_streamlit)
     signal.signal(signal.SIGTERM, lambda *a: (stop_streamlit(), sys.exit(0)))
     threading.Thread(target=watch_streamlit, daemon=True).start()
